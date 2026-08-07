@@ -72,7 +72,15 @@ func TestExecuteAndWaitFailsWithMarkerWhenEligible(t *testing.T) {
 	client, submitCount := newTestServers(t, []string{"failure"})
 
 	var markerChecks int32
-	m := NewMonitor(client, time.Millisecond, time.Second, DefaultNotFoundGracePeriod, false, true, true, DefaultMaxEV2AutoRetryFailures)
+	m := NewMonitor(client, MonitorConfig{
+		PollInterval:         time.Millisecond,
+		Timeout:              time.Second,
+		NotFoundGracePeriod:  DefaultNotFoundGracePeriod,
+		GatePromotion:        true,
+		AllowEV2Retry:        true,
+		AbortOnCancel:        false,
+		MaxAutoRetryFailures: DefaultMaxEV2AutoRetryFailures,
+	})
 	m.checkRetryMarker = func(ctx context.Context, jobURL string, maxAutoRetryFailures int) (RetryEligibility, error) {
 		atomic.AddInt32(&markerChecks, 1)
 		if !strings.Contains(jobURL, "job-1") {
@@ -103,7 +111,15 @@ func TestExecuteAndWaitFailsWithMarkerWhenEligible(t *testing.T) {
 func TestExecuteAndWaitFailsWithInfraMarkerWhenNoStepRanTests(t *testing.T) {
 	client, submitCount := newTestServers(t, []string{"failure"})
 
-	m := NewMonitor(client, time.Millisecond, time.Second, DefaultNotFoundGracePeriod, false, true, true, DefaultMaxEV2AutoRetryFailures)
+	m := NewMonitor(client, MonitorConfig{
+		PollInterval:         time.Millisecond,
+		Timeout:              time.Second,
+		NotFoundGracePeriod:  DefaultNotFoundGracePeriod,
+		GatePromotion:        true,
+		AllowEV2Retry:        true,
+		AbortOnCancel:        false,
+		MaxAutoRetryFailures: DefaultMaxEV2AutoRetryFailures,
+	})
 	m.checkRetryMarker = func(ctx context.Context, jobURL string, maxAutoRetryFailures int) (RetryEligibility, error) {
 		return InfraPreconditionEligible, nil
 	}
@@ -127,7 +143,15 @@ func TestExecuteAndWaitFailsWithInfraMarkerWhenNoStepRanTests(t *testing.T) {
 func TestExecuteAndWaitFailsPlainWhenMarkerAbsent(t *testing.T) {
 	client, submitCount := newTestServers(t, []string{"failure"})
 
-	m := NewMonitor(client, time.Millisecond, time.Second, DefaultNotFoundGracePeriod, false, true, true, DefaultMaxEV2AutoRetryFailures)
+	m := NewMonitor(client, MonitorConfig{
+		PollInterval:         time.Millisecond,
+		Timeout:              time.Second,
+		NotFoundGracePeriod:  DefaultNotFoundGracePeriod,
+		GatePromotion:        true,
+		AllowEV2Retry:        true,
+		AbortOnCancel:        false,
+		MaxAutoRetryFailures: DefaultMaxEV2AutoRetryFailures,
+	})
 	m.checkRetryMarker = func(ctx context.Context, jobURL string, maxAutoRetryFailures int) (RetryEligibility, error) {
 		return NotEligible, nil
 	}
@@ -167,7 +191,12 @@ func TestWaitForCompletionFailsAfterGracePeriodOn404(t *testing.T) {
 		// overall-timeout path; a failure here should return well before this deadline.
 		timeout = 30 * time.Second
 	)
-	m := NewMonitor(client, time.Millisecond, timeout, gracePeriod, false, false, false, DefaultMaxEV2AutoRetryFailures)
+	m := NewMonitor(client, MonitorConfig{
+		PollInterval:         time.Millisecond,
+		Timeout:              timeout,
+		NotFoundGracePeriod:  gracePeriod,
+		MaxAutoRetryFailures: DefaultMaxEV2AutoRetryFailures,
+	})
 
 	start := time.Now()
 	err := m.WaitForCompletion(testContext(), logr.Discard(), "job-1")
@@ -212,7 +241,12 @@ func TestWaitForCompletionToleratesTransient404(t *testing.T) {
 	// The grace period comfortably outlasts the one 404'd poll above, and the overall
 	// timeout comfortably outlasts the grace period, so a bug that fails fast on the
 	// first 404 (rather than tolerating it) is what this test catches.
-	m := NewMonitor(client, 10*time.Millisecond, 30*time.Second, time.Second, false, false, false, DefaultMaxEV2AutoRetryFailures)
+	m := NewMonitor(client, MonitorConfig{
+		PollInterval:         10 * time.Millisecond,
+		Timeout:              30 * time.Second,
+		NotFoundGracePeriod:  time.Second,
+		MaxAutoRetryFailures: DefaultMaxEV2AutoRetryFailures,
+	})
 
 	err := m.WaitForCompletion(testContext(), logr.Discard(), "job-1")
 	if err != nil {
@@ -223,7 +257,14 @@ func TestWaitForCompletionToleratesTransient404(t *testing.T) {
 func TestExecuteAndWaitSkipsMarkerCheckWhenNotAllowed(t *testing.T) {
 	client, submitCount := newTestServers(t, []string{"failure"})
 
-	m := NewMonitor(client, time.Millisecond, time.Second, DefaultNotFoundGracePeriod, false, true, false, DefaultMaxEV2AutoRetryFailures)
+	m := NewMonitor(client, MonitorConfig{
+		PollInterval:         time.Millisecond,
+		Timeout:              time.Second,
+		NotFoundGracePeriod:  DefaultNotFoundGracePeriod,
+		GatePromotion:        true,
+		AbortOnCancel:        false,
+		MaxAutoRetryFailures: DefaultMaxEV2AutoRetryFailures,
+	})
 	m.checkRetryMarker = func(ctx context.Context, jobURL string, maxAutoRetryFailures int) (RetryEligibility, error) {
 		t.Fatal("checkRetryMarker should not be called when allowEV2Retry is false")
 		return NotEligible, nil
