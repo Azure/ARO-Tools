@@ -16,10 +16,23 @@ package istio
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr"
+	"github.com/go-logr/logr/funcr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -28,7 +41,10 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/fake"
+	"k8s.io/client-go/rest"
 	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/utils/ptr"
 )
@@ -529,6 +545,468 @@ func TestWaitForRollout_Timeout(t *testing.T) {
 	assert.ErrorContains(t, err, "rollout did not converge in app-ns")
 }
 
+func TestWaitForRollout_RetriesTransientListError(t *testing.T) {
+	for _, tc := range []struct {
+		resource string
+		err      error
+	}{
+		{"deployments", apierrors.NewTimeoutError("the server was unable to return a response in the time allotted", 0)},
+		{"statefulsets", apierrors.NewServiceUnavailable("apiserver unavailable")},
+		{"daemonsets", apierrors.NewTooManyRequests("rate limited", 1)},
+	} {
+		t.Run(tc.resource, func(t *testing.T) {
+			fakeClient := fake.NewSimpleClientset()
+			listCalls := 0
+			fakeClient.PrependReactor("list", tc.resource, func(action k8stesting.Action) (bool, runtime.Object, error) {
+				listCalls++
+				if listCalls == 1 {
+					return true, nil, tc.err
+				}
+				return false, nil, nil
+			})
+
+			err := WaitForRollout(context.Background(), NewKubeClientFromInterface(fakeClient), "app-ns", 5*time.Second, 50*time.Millisecond)
+			require.NoError(t, err, "a transient %s list error should be retried within the rollout poll budget", tc.resource)
+			assert.GreaterOrEqual(t, listCalls, 2, "expected a retry after the transient error")
+		})
+	}
+}
+
+func TestWaitForRollout_TimeoutAfterTransientErrorDoesNotBlameTransientError(t *testing.T) {
+	fakeClient := fake.NewSimpleClientset(
+		&appsv1.Deployment{
+			ObjectMeta: metav1.ObjectMeta{Name: "stuck", Namespace: "app-ns", Generation: 1},
+			Spec:       appsv1.DeploymentSpec{Replicas: ptr.To[int32](1)},
+			Status:     appsv1.DeploymentStatus{ObservedGeneration: 1, UpdatedReplicas: 0, ReadyReplicas: 0},
+		},
+	)
+	listCalls := 0
+	fakeClient.PrependReactor("list", "deployments", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		listCalls++
+		if listCalls == 1 {
+			return true, nil, apierrors.NewTimeoutError(
+				"the server was unable to return a response in the time allotted, but may still be processing the request",
+				0,
+			)
+		}
+		return false, nil, nil
+	})
+
+	err := WaitForRollout(context.Background(), NewKubeClientFromInterface(fakeClient), "app-ns", 300*time.Millisecond, 50*time.Millisecond)
+	require.Error(t, err)
+	assert.ErrorContains(t, err, "rollout did not converge in app-ns")
+	assert.NotContains(t, err.Error(), "unable to return a response",
+		"workload never became ready after the transient error cleared; the timeout should not blame the stale transient error")
+}
+
+func TestWaitForRollout_RetriesClientSideConnectionReset(t *testing.T) {
+	fakeClient := fake.NewSimpleClientset(
+		&appsv1.Deployment{
+			ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "app-ns", Generation: 1},
+			Spec:       appsv1.DeploymentSpec{Replicas: ptr.To[int32](1)},
+			Status:     appsv1.DeploymentStatus{ObservedGeneration: 1, UpdatedReplicas: 1, ReadyReplicas: 1},
+		},
+	)
+	listCalls := 0
+	fakeClient.PrependReactor("list", "deployments", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		listCalls++
+		if listCalls == 1 {
+			// The shape client-go returns when the apiserver drops a connection.
+			return true, nil, &url.Error{
+				Op: "Get", URL: "https://apiserver/apis/apps/v1/deployments",
+				Err: fmt.Errorf("read tcp: %w", syscall.ECONNRESET),
+			}
+		}
+		return false, nil, nil
+	})
+
+	err := WaitForRollout(context.Background(), NewKubeClientFromInterface(fakeClient), "app-ns", 5*time.Second, 50*time.Millisecond)
+	require.NoError(t, err, "a dropped connection should be retried within the rollout poll budget")
+	assert.GreaterOrEqual(t, listCalls, 2, "expected a retry after the connection reset")
+}
+
+func TestWaitForRollout_RetriesRealMidResponseDisconnect(t *testing.T) {
+	var deploymentCalls atomic.Int32
+	emptyList := func(kind string) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprintf(w, `{"kind":%q,"apiVersion":"apps/v1","metadata":{},"items":[]}`, kind)
+		}
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/apis/apps/v1/namespaces/app-ns/deployments", func(w http.ResponseWriter, r *http.Request) {
+		if deploymentCalls.Add(1) == 1 {
+			// Promise a body, send part of it, then drop the connection.
+			// (assert, not require: this runs on the server's goroutine.)
+			conn, buf, err := w.(http.Hijacker).Hijack()
+			if !assert.NoError(t, err) {
+				return
+			}
+			fmt.Fprint(buf, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 1000\r\n\r\n{\"kind\":")
+			assert.NoError(t, buf.Flush())
+			assert.NoError(t, conn.Close())
+			return
+		}
+		emptyList("DeploymentList")(w, r)
+	})
+	mux.HandleFunc("/apis/apps/v1/namespaces/app-ns/statefulsets", emptyList("StatefulSetList"))
+	mux.HandleFunc("/apis/apps/v1/namespaces/app-ns/daemonsets", emptyList("DaemonSetList"))
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+
+	client, err := kubernetes.NewForConfig(&rest.Config{Host: srv.URL})
+	require.NoError(t, err)
+
+	err = WaitForRollout(context.Background(), NewKubeClientFromInterface(client), "app-ns", 2*time.Second, 20*time.Millisecond)
+	require.NoError(t, err, "a connection dropped mid-response should be retried, not abort the rollout")
+	assert.GreaterOrEqual(t, deploymentCalls.Load(), int32(2))
+}
+
+func TestWaitForRollout_ParentContextDeadlineIsNotTransient(t *testing.T) {
+	fakeClient := fake.NewSimpleClientset()
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+	fakeClient.PrependReactor("list", "deployments", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		// Block like a real in-flight request, then fail with the shape client-go
+		// returns when the caller's context expires mid-request.
+		<-ctx.Done()
+		return true, nil, &url.Error{Op: "Get", URL: "https://apiserver/apis/apps/v1/deployments", Err: ctx.Err()}
+	})
+
+	err := WaitForRollout(ctx, NewKubeClientFromInterface(fakeClient), "app-ns", 5*time.Second, 20*time.Millisecond)
+	require.Error(t, err)
+	assert.ErrorContains(t, err, "failed to list deployments",
+		"expiry of the parent upgrade context must abort the rollout, not be retried as an apiserver blip")
+}
+
+func TestTransientKubeAPIReason(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+		want string // transient reason; "" means not transient
+	}{
+		{
+			name: "timeout",
+			err: apierrors.NewTimeoutError(
+				"the server was unable to return a response in the time allotted, but may still be processing the request", 0),
+			want: "Timeout",
+		},
+		{
+			name: "server timeout",
+			err:  apierrors.NewServerTimeout(schema.GroupResource{Resource: "deployments"}, "list", 0),
+			want: "ServerTimeout",
+		},
+		{
+			name: "too many requests",
+			err:  apierrors.NewTooManyRequests("rate limited", 1),
+			want: "TooManyRequests",
+		},
+		{
+			name: "service unavailable",
+			err:  apierrors.NewServiceUnavailable("apiserver unavailable"),
+			want: "ServiceUnavailable",
+		},
+		{
+			name: "internal error",
+			err:  apierrors.NewInternalError(fmt.Errorf("etcd is having a moment")),
+			want: "InternalError",
+		},
+		{
+			name: "dial i/o timeout",
+			err:  &net.OpError{Op: "dial", Net: "tcp", Err: os.ErrDeadlineExceeded},
+			want: "net-timeout",
+		},
+		{
+			name: "connection reset by peer",
+			err:  fmt.Errorf("Get %q: %w", "https://apiserver/apis/apps/v1/deployments", syscall.ECONNRESET),
+			want: "connection-reset",
+		},
+		{
+			name: "connection refused",
+			err:  fmt.Errorf("Get %q: %w", "https://apiserver/apis/apps/v1/deployments", syscall.ECONNREFUSED),
+			want: "connection-refused",
+		},
+		{
+			name: "unexpected EOF wrapped by fmt.Errorf",
+			err:  fmt.Errorf("failed to list istiod deployments: %w", io.ErrUnexpectedEOF),
+			want: "eof",
+		},
+		{
+			name: "url.Error wrapping unexpected EOF",
+			err:  &url.Error{Op: "Get", URL: "https://apiserver/apis/apps/v1/deployments", Err: io.ErrUnexpectedEOF},
+			want: "eof",
+		},
+		{
+			name: "url.Error wrapping EOF",
+			err:  &url.Error{Op: "Get", URL: "https://apiserver/apis/apps/v1/deployments", Err: io.EOF},
+			want: "eof",
+		},
+		{
+			name: "http2 client connection lost",
+			err:  &url.Error{Op: "Get", URL: "https://apiserver/apis/apps/v1/deployments", Err: errors.New("http2: client connection lost")},
+			want: "http2-connection-lost",
+		},
+		{
+			name: "http2 GOAWAY",
+			err:  errors.New("http2: server sent GOAWAY and closed the connection; LastStreamID=1, ErrCode=NO_ERROR"),
+			want: "eof",
+		},
+		{
+			name: "TLS misconfiguration is not transient",
+			err:  &url.Error{Op: "Get", URL: "https://apiserver/apis/apps/v1/deployments", Err: errors.New("x509: certificate signed by unknown authority")},
+		},
+		{
+			name: "context canceled is not transient",
+			err:  context.Canceled,
+		},
+		{
+			name: "url.Error wrapping context canceled is not transient",
+			err:  &url.Error{Op: "Get", URL: "https://apiserver/apis/apps/v1/deployments", Err: context.Canceled},
+		},
+		{
+			name: "forbidden is not transient",
+			err:  apierrors.NewForbidden(schema.GroupResource{Resource: "deployments"}, "web", fmt.Errorf("denied")),
+		},
+		{
+			name: "plain error is not transient",
+			err:  fmt.Errorf("connection reset"),
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			reason, transient := transientKubeAPIReason(context.Background(), tt.err)
+			assert.Equal(t, tt.want != "", transient)
+			assert.Equal(t, tt.want, reason)
+		})
+	}
+
+	t.Run("dead context makes any error fatal", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		_, transient := transientKubeAPIReason(ctx, apierrors.NewTimeoutError(
+			"the server was unable to return a response in the time allotted", 0))
+		assert.False(t, transient, "an error observed after the parent context expired must not be retried")
+	})
+}
+
+func TestWaitForRollout_CallerTimeoutIsNotBlamedOnApiserver(t *testing.T) {
+	fakeClient := fake.NewSimpleClientset()
+	fakeClient.PrependReactor("list", "deployments", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewTimeoutError("the server was unable to return a response in the time allotted", 0)
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
+	defer cancel()
+
+	err := WaitForRollout(ctx, NewKubeClientFromInterface(fakeClient), "app-ns", 5*time.Second, 50*time.Millisecond)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.NotContains(t, err.Error(), "last error", "the caller's own timeout must not be blamed on the apiserver")
+}
+
+func TestWaitForRollout_PermanentErrorAtBudgetDeadlineIsReturned(t *testing.T) {
+	fakeClient := fake.NewSimpleClientset()
+	listCalls := 0
+	fakeClient.PrependReactor("list", "deployments", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		listCalls++
+		if listCalls == 1 {
+			return true, nil, apierrors.NewTimeoutError("the server was unable to return a response in the time allotted", 0)
+		}
+		time.Sleep(250 * time.Millisecond) // outlives the budget deadline
+		return true, nil, fmt.Errorf("deployment list forbidden")
+	})
+
+	err := WaitForRollout(context.Background(), NewKubeClientFromInterface(fakeClient), "app-ns", 200*time.Millisecond, 50*time.Millisecond)
+	assert.ErrorContains(t, err, "failed to list deployments: deployment list forbidden")
+}
+
+func TestWaitForRollout_PermanentErrorAfterTransientIsNotBlamedOnTransientError(t *testing.T) {
+	fakeClient := fake.NewSimpleClientset(
+		&appsv1.Deployment{
+			ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "app-ns", Generation: 1},
+			Spec:       appsv1.DeploymentSpec{Replicas: ptr.To[int32](1)},
+			Status:     appsv1.DeploymentStatus{ObservedGeneration: 1, UpdatedReplicas: 1, ReadyReplicas: 1},
+		},
+	)
+	listCalls := 0
+	fakeClient.PrependReactor("list", "deployments", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		listCalls++
+		if listCalls == 1 {
+			return true, nil, apierrors.NewTimeoutError("the server was unable to return a response in the time allotted", 0)
+		}
+		return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "deployments"}, "web", fmt.Errorf("denied"))
+	})
+
+	err := WaitForRollout(context.Background(), NewKubeClientFromInterface(fakeClient), "app-ns", 5*time.Second, 50*time.Millisecond)
+	require.Error(t, err)
+	assert.ErrorContains(t, err, "failed to list deployments")
+	assert.ErrorContains(t, err, "is forbidden")
+	assert.NotContains(t, err.Error(), "last error",
+		"a permanent error that ends the wait must not carry the stale transient error as its last error")
+}
+
+func TestWaitForRollout_PersistentTransientErrorReportsLastError(t *testing.T) {
+	fakeClient := fake.NewSimpleClientset()
+	start := time.Now()
+	fakeClient.PrependReactor("list", "deployments", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		// Like a real request: take time, so the final attempt outlives the budget, and
+		// fail that attempt the way client-go does when its context expires.
+		time.Sleep(60 * time.Millisecond)
+		if time.Since(start) > 205*time.Millisecond {
+			return true, nil, &url.Error{Op: "Get", URL: "https://apiserver/apis/apps/v1/deployments", Err: context.DeadlineExceeded}
+		}
+		return true, nil, apierrors.NewTimeoutError(
+			"the server was unable to return a response in the time allotted, but may still be processing the request", 0)
+	})
+
+	err := WaitForRollout(context.Background(), NewKubeClientFromInterface(fakeClient), "app-ns", 200*time.Millisecond, 50*time.Millisecond)
+	require.Error(t, err)
+	assert.ErrorContains(t, err, "rollout did not converge in app-ns")
+	assert.ErrorContains(t, err, "workload state never observed")
+	assert.ErrorContains(t, err, "last error: Timeout: the server was unable to return a response",
+		"timeout error should surface the last transient apiserver error, not just context.DeadlineExceeded")
+	assert.NotContains(t, err.Error(), "failed to list deployments",
+		"the attempt that straddles the budget deadline must not be reported as a fatal list error")
+}
+
+func TestWaitForRollout_DedupesTransientErrorLogging(t *testing.T) {
+	fakeClient := fake.NewSimpleClientset()
+	fakeClient.PrependReactor("list", "deployments", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewTimeoutError(
+			"the server was unable to return a response in the time allotted, but may still be processing the request", 0)
+	})
+
+	var mu sync.Mutex
+	var transientLogLines int
+	logger := funcr.New(func(prefix, args string) {
+		mu.Lock()
+		defer mu.Unlock()
+		if strings.Contains(args, "transient error listing deployments") {
+			transientLogLines++
+		}
+	}, funcr.Options{})
+	ctx := logr.NewContext(context.Background(), logger)
+
+	err := WaitForRollout(ctx, NewKubeClientFromInterface(fakeClient), "app-ns", 300*time.Millisecond, 50*time.Millisecond)
+	require.Error(t, err)
+
+	mu.Lock()
+	defer mu.Unlock()
+	assert.Equal(t, 1, transientLogLines,
+		"identical transient errors should be logged exactly once")
+}
+
+func TestWaitForRollout_DedupesTransientErrorWithVaryingPort(t *testing.T) {
+	fakeClient := fake.NewSimpleClientset()
+	listCalls := 0
+	fakeClient.PrependReactor("list", "deployments", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		listCalls++
+		// Each reconnect uses a new ephemeral port, so the message differs every poll.
+		return true, nil, &url.Error{Op: "Get", URL: "https://apiserver/apis/apps/v1/namespaces/app-ns/deployments", Err: &net.OpError{
+			Op: "read", Net: "tcp",
+			Source: &net.TCPAddr{IP: net.IPv4(10, 0, 0, 1), Port: 50000 + listCalls},
+			Addr:   &net.TCPAddr{IP: net.IPv4(10, 0, 0, 2), Port: 443},
+			Err:    os.NewSyscallError("read", syscall.ECONNRESET),
+		}}
+	})
+
+	var mu sync.Mutex
+	var transientLogLines int
+	logger := funcr.New(func(prefix, args string) {
+		mu.Lock()
+		defer mu.Unlock()
+		if strings.Contains(args, "transient error listing deployments") {
+			transientLogLines++
+		}
+	}, funcr.Options{})
+	ctx := logr.NewContext(context.Background(), logger)
+
+	err := WaitForRollout(ctx, NewKubeClientFromInterface(fakeClient), "app-ns", 300*time.Millisecond, 50*time.Millisecond)
+	require.Error(t, err)
+
+	mu.Lock()
+	defer mu.Unlock()
+	require.GreaterOrEqual(t, listCalls, 3)
+	assert.Equal(t, 1, transientLogLines,
+		"the same reset condition should be logged once even though each error names a different local port")
+}
+
+func TestWaitForRollout_LogsSameReasonAtNewCallSite(t *testing.T) {
+	fakeClient := fake.NewSimpleClientset()
+	reset := fmt.Errorf("read: %w", syscall.ECONNRESET)
+	deploymentCalls := 0
+	fakeClient.PrependReactor("list", "deployments", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		deploymentCalls++
+		if deploymentCalls == 1 {
+			return true, nil, reset
+		}
+		return false, nil, nil
+	})
+	fakeClient.PrependReactor("list", "statefulsets", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, reset
+	})
+
+	var mu sync.Mutex
+	var logged []string
+	logger := funcr.New(func(prefix, args string) {
+		mu.Lock()
+		defer mu.Unlock()
+		if strings.Contains(args, "transient error listing") {
+			logged = append(logged, args)
+		}
+	}, funcr.Options{})
+	ctx := logr.NewContext(context.Background(), logger)
+
+	err := WaitForRollout(ctx, NewKubeClientFromInterface(fakeClient), "app-ns", 300*time.Millisecond, 50*time.Millisecond)
+	require.Error(t, err)
+
+	mu.Lock()
+	defer mu.Unlock()
+	require.Len(t, logged, 2, "the same reason at a different list call should be logged once per call site")
+	assert.Contains(t, logged[0], "listing deployments")
+	assert.Contains(t, logged[1], "listing statefulsets")
+}
+
+func TestWaitForRollout_LogsRecurringTransientErrorAfterCleanPoll(t *testing.T) {
+	fakeClient := fake.NewSimpleClientset(
+		// Stuck, so the rollout keeps polling.
+		&appsv1.Deployment{
+			ObjectMeta: metav1.ObjectMeta{Name: "stuck", Namespace: "app-ns", Generation: 2},
+			Spec:       appsv1.DeploymentSpec{Replicas: ptr.To[int32](1)},
+			Status:     appsv1.DeploymentStatus{ObservedGeneration: 1, UpdatedReplicas: 0, ReadyReplicas: 0},
+		},
+	)
+	transientErr := apierrors.NewTimeoutError(
+		"the server was unable to return a response in the time allotted, but may still be processing the request", 0)
+	listCalls := 0
+	fakeClient.PrependReactor("list", "deployments", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		listCalls++
+		// Polls: transient (logged), clean (re-arms dedup), same transient (logged again).
+		if listCalls == 1 || listCalls == 3 {
+			return true, nil, transientErr
+		}
+		return false, nil, nil
+	})
+
+	var mu sync.Mutex
+	var transientLogLines int
+	logger := funcr.New(func(prefix, args string) {
+		mu.Lock()
+		defer mu.Unlock()
+		if strings.Contains(args, "transient error listing deployments") {
+			transientLogLines++
+		}
+	}, funcr.Options{})
+	ctx := logr.NewContext(context.Background(), logger)
+
+	err := WaitForRollout(ctx, NewKubeClientFromInterface(fakeClient), "app-ns", 400*time.Millisecond, 30*time.Millisecond)
+	require.Error(t, err)
+	require.GreaterOrEqual(t, listCalls, 3, "test setup requires at least three polls")
+
+	mu.Lock()
+	defer mu.Unlock()
+	assert.Equal(t, 2, transientLogLines,
+		"an identical transient error recurring after a clean poll should be logged again, not suppressed by stale dedup state")
+}
+
 func TestCreateRevisionConfigMap(t *testing.T) {
 	fakeClient := fake.NewSimpleClientset()
 	kubeClient := NewKubeClientFromInterface(fakeClient)
@@ -684,6 +1162,207 @@ func TestWaitForRolloutAllNamespaces_ContextCancellation(t *testing.T) {
 
 	err := WaitForRolloutAllNamespaces(ctx, kubeClient, 5*time.Second, 50*time.Millisecond)
 	assert.Error(t, err, "should fail promptly when context is already cancelled")
+}
+
+func TestWaitForRolloutAllNamespaces_ParentContextDeadlineIsNotTransient(t *testing.T) {
+	fakeClient := fake.NewSimpleClientset()
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+	fakeClient.PrependReactor("list", "namespaces", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		// Block like a real in-flight request, then fail with the shape client-go
+		// returns when the caller's context expires mid-request.
+		<-ctx.Done()
+		return true, nil, &url.Error{Op: "Get", URL: "https://apiserver/api/v1/namespaces", Err: ctx.Err()}
+	})
+
+	err := WaitForRolloutAllNamespaces(ctx, NewKubeClientFromInterface(fakeClient), 5*time.Second, 20*time.Millisecond)
+	require.Error(t, err)
+	assert.ErrorContains(t, err, "failed to get mesh namespaces: failed to list mesh namespaces: Get",
+		"expiry of the parent upgrade context must abort with the raw error, not be retried as a transient namespace-list error")
+	assert.NotContains(t, err.Error(), "last error:",
+		"the parent-context expiry must not be reported as a transient error that was being retried")
+}
+
+func TestWaitForRolloutAllNamespaces_RetriesTransientNamespaceListError(t *testing.T) {
+	shortNamespaceListPollInterval(t)
+	fakeClient := fake.NewSimpleClientset(
+		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "ns-a", Labels: map[string]string{"istio.io/rev": "asm-1-29"}}},
+		&appsv1.Deployment{
+			ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "ns-a", Generation: 1},
+			Spec:       appsv1.DeploymentSpec{Replicas: ptr.To[int32](1)},
+			Status:     appsv1.DeploymentStatus{ObservedGeneration: 1, UpdatedReplicas: 1, ReadyReplicas: 1},
+		},
+	)
+	listCalls := 0
+	fakeClient.PrependReactor("list", "namespaces", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		listCalls++
+		if listCalls == 1 {
+			return true, nil, apierrors.NewTimeoutError(
+				"the server was unable to return a response in the time allotted, but may still be processing the request", 0)
+		}
+		return false, nil, nil
+	})
+
+	err := WaitForRolloutAllNamespaces(context.Background(), NewKubeClientFromInterface(fakeClient), 5*time.Second, 50*time.Millisecond)
+	require.NoError(t, err, "apiserver namespace list timeout should be retried within the namespace-list retry budget")
+	assert.GreaterOrEqual(t, listCalls, 2, "expected a retry after the transient timeout")
+}
+
+// shortNamespaceListPollInterval keeps retry tests fast; restored via t.Cleanup.
+func shortNamespaceListPollInterval(t *testing.T) {
+	t.Helper()
+	original := namespaceListPollInterval
+	namespaceListPollInterval = 20 * time.Millisecond
+	t.Cleanup(func() { namespaceListPollInterval = original })
+}
+
+func TestUpdateMeshNamespaceLabels_RetriesTransientNamespaceListError(t *testing.T) {
+	shortNamespaceListPollInterval(t)
+	fakeClient := fake.NewSimpleClientset(
+		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "ns-a", Labels: map[string]string{"istio.io/rev": "asm-1-28"}}},
+	)
+	listCalls := 0
+	fakeClient.PrependReactor("list", "namespaces", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		listCalls++
+		if listCalls == 1 {
+			return true, nil, apierrors.NewTimeoutError(
+				"the server was unable to return a response in the time allotted, but may still be processing the request", 0)
+		}
+		return false, nil, nil
+	})
+	kubeClient := NewKubeClientFromInterface(fakeClient)
+
+	updated, err := UpdateMeshNamespaceLabels(context.Background(), kubeClient, "asm-1-29")
+	require.NoError(t, err, "a transient apiserver error on the namespace list should be retried, not fail the label update")
+	assert.Equal(t, 1, updated)
+	assert.GreaterOrEqual(t, listCalls, 2, "expected a retry after the transient timeout")
+}
+
+func TestExecuteRestartAllNamespaces_RetriesTransientNamespaceListError(t *testing.T) {
+	shortNamespaceListPollInterval(t)
+	fakeClient := fake.NewSimpleClientset(
+		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "ns-a", Labels: map[string]string{"istio.io/rev": "asm-1-29"}}},
+	)
+	listCalls := 0
+	fakeClient.PrependReactor("list", "namespaces", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		listCalls++
+		if listCalls == 1 {
+			return true, nil, apierrors.NewTimeoutError(
+				"the server was unable to return a response in the time allotted, but may still be processing the request", 0)
+		}
+		return false, nil, nil
+	})
+	kubeClient := NewKubeClientFromInterface(fakeClient)
+
+	_, err := ExecuteRestartAllNamespaces(context.Background(), kubeClient, "asm-1-29")
+	require.NoError(t, err, "a transient apiserver error on the namespace list should be retried, not fail the restart")
+	assert.GreaterOrEqual(t, listCalls, 2, "expected a retry after the transient timeout")
+}
+
+func TestExecuteRestartAllNamespaces_PermanentNamespaceListErrorNotRewrapped(t *testing.T) {
+	fakeClient := fake.NewSimpleClientset()
+	fakeClient.PrependReactor("list", "namespaces", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, fmt.Errorf("namespace list forbidden")
+	})
+
+	_, err := ExecuteRestartAllNamespaces(context.Background(), NewKubeClientFromInterface(fakeClient), "asm-1-29")
+	assert.EqualError(t, err, "failed to list mesh namespaces for restart: failed to list mesh namespaces: namespace list forbidden",
+		"the retry helper must not add its own layer to a permanent error")
+}
+
+func TestGetMeshNamespacesWithRetry_PermanentErrorAfterTransientIsNotBlamedOnRetry(t *testing.T) {
+	shortNamespaceListPollInterval(t)
+	fakeClient := fake.NewSimpleClientset()
+	listCalls := 0
+	fakeClient.PrependReactor("list", "namespaces", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		listCalls++
+		if listCalls == 1 {
+			return true, nil, apierrors.NewTimeoutError("the server was unable to return a response in the time allotted", 0)
+		}
+		return true, nil, fmt.Errorf("namespace list forbidden")
+	})
+
+	_, err := getMeshNamespacesWithRetry(context.Background(), NewKubeClientFromInterface(fakeClient))
+	assert.EqualError(t, err, "failed to list mesh namespaces: namespace list forbidden")
+}
+
+func TestGetMeshNamespacesWithRetry_CallerTimeoutIsNotBlamedOnApiserver(t *testing.T) {
+	shortNamespaceListPollInterval(t)
+	fakeClient := fake.NewSimpleClientset()
+	fakeClient.PrependReactor("list", "namespaces", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewTimeoutError("the server was unable to return a response in the time allotted", 0)
+	})
+	// The caller's deadline (e.g. the overall upgrade timeout) expires between polls,
+	// long before the namespace-list budget.
+	ctx, cancel := context.WithTimeout(context.Background(), 70*time.Millisecond)
+	defer cancel()
+
+	_, err := getMeshNamespacesWithRetry(ctx, NewKubeClientFromInterface(fakeClient))
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.NotContains(t, err.Error(), "last error", "the caller's own timeout must not be blamed on the apiserver")
+}
+
+func TestGetMeshNamespacesWithRetry_PermanentErrorAtBudgetDeadlineIsReturned(t *testing.T) {
+	shortNamespaceListPollInterval(t)
+	original := namespaceListRetryTimeout
+	namespaceListRetryTimeout = 100 * time.Millisecond
+	t.Cleanup(func() { namespaceListRetryTimeout = original })
+	fakeClient := fake.NewSimpleClientset()
+	listCalls := 0
+	fakeClient.PrependReactor("list", "namespaces", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		listCalls++
+		if listCalls == 1 {
+			return true, nil, apierrors.NewTimeoutError("the server was unable to return a response in the time allotted", 0)
+		}
+		time.Sleep(120 * time.Millisecond) // outlives the budget deadline
+		return true, nil, fmt.Errorf("namespace list forbidden")
+	})
+
+	_, err := getMeshNamespacesWithRetry(context.Background(), NewKubeClientFromInterface(fakeClient))
+	assert.EqualError(t, err, "failed to list mesh namespaces: namespace list forbidden")
+}
+
+func TestGetMeshNamespacesWithRetry_PersistentTransientErrorReportsLastError(t *testing.T) {
+	shortNamespaceListPollInterval(t)
+	original := namespaceListRetryTimeout
+	namespaceListRetryTimeout = 100 * time.Millisecond
+	t.Cleanup(func() { namespaceListRetryTimeout = original })
+	fakeClient := fake.NewSimpleClientset()
+	start := time.Now()
+	fakeClient.PrependReactor("list", "namespaces", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		// Like a real request: take time, so the final attempt outlives the budget, and
+		// fail that attempt the way client-go does when its context expires.
+		time.Sleep(30 * time.Millisecond)
+		if time.Since(start) > namespaceListRetryTimeout+5*time.Millisecond {
+			return true, nil, &url.Error{Op: "Get", URL: "https://apiserver/api/v1/namespaces", Err: context.DeadlineExceeded}
+		}
+		return true, nil, apierrors.NewTimeoutError("the server was unable to return a response in the time allotted", 0)
+	})
+
+	_, err := getMeshNamespacesWithRetry(context.Background(), NewKubeClientFromInterface(fakeClient))
+	require.Error(t, err)
+	assert.ErrorContains(t, err, "gave up retrying mesh namespace list")
+	assert.ErrorContains(t, err, "last error: failed to list mesh namespaces: Timeout: the server was unable to return a response")
+}
+
+func TestWaitForRolloutAllNamespaces_NamespaceListRetryBudgetIsIndependentOfRolloutTimeout(t *testing.T) {
+	original := namespaceListRetryTimeout
+	namespaceListRetryTimeout = 150 * time.Millisecond
+	t.Cleanup(func() { namespaceListRetryTimeout = original })
+
+	fakeClient := fake.NewSimpleClientset()
+	fakeClient.PrependReactor("list", "namespaces", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewTimeoutError(
+			"the server was unable to return a response in the time allotted, but may still be processing the request", 0)
+	})
+
+	start := time.Now()
+	err := WaitForRolloutAllNamespaces(context.Background(), NewKubeClientFromInterface(fakeClient), 5*time.Second, 50*time.Millisecond)
+	elapsed := time.Since(start)
+
+	require.Error(t, err)
+	assert.Less(t, elapsed, 1*time.Second,
+		"a persistent transient namespace-list error should give up on its own short budget, not consume the much longer RolloutTimeout")
 }
 
 func TestExecuteRestartAllNamespaces_ConcurrentSuccess(t *testing.T) {
