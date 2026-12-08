@@ -16,16 +16,13 @@ package scripts
 
 import (
 	"context"
-	"errors"
 	"fmt"
-	"net/http"
 	"strings"
 	"time"
 
 	"github.com/go-logr/logr"
 
 	"github.com/Azure/ARO-Tools/tools/cmdutils"
-	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/runtime"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/kusto/armkusto/v2"
 )
@@ -121,11 +118,6 @@ func (o *RawCleanupOptions) execute(ctx context.Context, client *armkusto.Script
 		logger.Info("Deleting script registration", "resourceID", resourceID)
 		poller, err := client.BeginDelete(ctx, o.ResourceGroup, o.ClusterName, o.DatabaseName, name, nil)
 		if err != nil {
-			var responseError *azcore.ResponseError
-			if errors.As(err, &responseError) && responseError.StatusCode == http.StatusNotFound {
-				logger.Info("Script registration is already absent", "resourceID", resourceID)
-				continue
-			}
 			return fmt.Errorf("delete script registration %q: %w", resourceID, err)
 		}
 		if _, err := poller.PollUntilDone(ctx, &runtime.PollUntilDoneOptions{Frequency: 5 * time.Second}); err != nil {

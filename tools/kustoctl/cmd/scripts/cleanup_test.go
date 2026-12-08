@@ -129,9 +129,9 @@ func TestCleanupContinuesWhenScriptIsAlreadyAbsent(t *testing.T) {
 		}
 		calls++
 		if calls == 1 {
-			return response(req, http.StatusNotFound, `{"error":{"code":"ResourceNotFound","message":"Already absent"}}`), nil
+			return response(req, http.StatusNoContent, ""), nil
 		}
-		return response(req, http.StatusNoContent, ""), nil
+		return response(req, http.StatusOK, ""), nil
 	})
 	if err := testOptions().execute(t.Context(), client); err != nil {
 		t.Fatal(err)
@@ -141,19 +141,31 @@ func TestCleanupContinuesWhenScriptIsAlreadyAbsent(t *testing.T) {
 	}
 }
 
-func TestCleanupStopsOnAuthorizationFailure(t *testing.T) {
-	var calls int
-	client := newTestClient(t, func(req *http.Request) (*http.Response, error) {
-		calls++
-		return response(req, http.StatusForbidden, `{"error":{"code":"AuthorizationFailed","message":"Denied"}}`), nil
-	})
-	err := testOptions().execute(t.Context(), client)
-	var responseError *azcore.ResponseError
-	if !errors.As(err, &responseError) || responseError.StatusCode != http.StatusForbidden {
-		t.Fatalf("expected authorization failure, got %v", err)
-	}
-	if calls != 1 {
-		t.Fatalf("expected cleanup to stop after the failed deletion, got %d requests", calls)
+func TestCleanupStopsOnInitialDeleteError(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		code   string
+	}{
+		{"authorization failure", http.StatusForbidden, "AuthorizationFailed"},
+		{"missing resource group", http.StatusNotFound, "ResourceGroupNotFound"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls int
+			client := newTestClient(t, func(req *http.Request) (*http.Response, error) {
+				calls++
+				body := fmt.Sprintf(`{"error":{"code":%q,"message":"Delete failed"}}`, tc.code)
+				return response(req, tc.status, body), nil
+			})
+			err := testOptions().execute(t.Context(), client)
+			var responseError *azcore.ResponseError
+			if !errors.As(err, &responseError) || responseError.StatusCode != tc.status || responseError.ErrorCode != tc.code {
+				t.Fatalf("expected %s, got %v", tc.code, err)
+			}
+			if calls != 1 {
+				t.Fatalf("expected cleanup to stop after the failed deletion, got %d requests", calls)
+			}
+		})
 	}
 }
 
