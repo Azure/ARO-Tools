@@ -643,6 +643,62 @@ func TestValidatePipelineSchema(t *testing.T) {
 	}
 }
 
+func TestKustoScriptCleanupSchemaValidation(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		mutate func(map[string]interface{})
+	}{
+		{name: "valid"},
+		{name: "empty scripts", mutate: func(s map[string]interface{}) { s["scripts"] = []string{} }},
+		{name: "duplicate scripts", mutate: func(s map[string]interface{}) { s["scripts"] = []string{"legacy-one", "legacy-one"} }},
+		{name: "missing cluster", mutate: func(s map[string]interface{}) { delete(s, "clusterName") }},
+		{name: "missing enabled", mutate: func(s map[string]interface{}) { delete(s, "enabled") }},
+		{name: "missing identity", mutate: func(s map[string]interface{}) { delete(s, "identityFrom") }},
+		{name: "unknown field", mutate: func(s map[string]interface{}) { s["deleteAll"] = "true" }},
+		{name: "invalid timeout", mutate: func(s map[string]interface{}) { s["timeout"] = "soon" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			step := map[string]interface{}{
+				"name":         "cleanup",
+				"action":       "KustoScriptCleanup",
+				"clusterName":  "test-cluster",
+				"databaseName": "test-db",
+				"scripts":      []string{"legacy-one", "legacy-two"},
+				"enabled":      "true",
+				"identityFrom": map[string]interface{}{
+					"resourceGroup": "global", "step": "output", "name": "identity",
+				},
+			}
+			if tc.mutate != nil {
+				tc.mutate(step)
+			}
+			content, err := json.Marshal(map[string]interface{}{
+				"serviceGroup": "test",
+				"rolloutName":  "test",
+				"resourceGroups": []interface{}{
+					map[string]interface{}{
+						"name": "rg", "resourceGroup": "rg", "subscription": "sub",
+						"steps": []interface{}{step},
+					},
+				},
+			})
+			assert.NilError(t, err)
+			err = ValidatePipelineSchema(content)
+			if tc.mutate != nil {
+				assert.ErrorContains(t, err, "pipeline is not compliant with schema")
+				return
+			}
+			assert.NilError(t, err)
+			rawSteps, err := json.Marshal([]interface{}{step})
+			assert.NilError(t, err)
+			var steps Steps
+			assert.NilError(t, json.Unmarshal(rawSteps, &steps))
+			_, ok := steps[0].(*KustoScriptCleanupStep)
+			assert.Assert(t, ok, "cleanup action must decode to its native step type")
+		})
+	}
+}
+
 func TestARMStackSchemaValidation(t *testing.T) {
 	const schemaErr = "pipeline is not compliant with schema pipeline.schema.v1"
 	createStep := func() map[string]interface{} {
