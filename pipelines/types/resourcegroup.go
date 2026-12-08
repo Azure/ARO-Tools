@@ -157,8 +157,6 @@ func (s *Steps) UnmarshalJSON(data []byte) error {
 			step = &GrafanaDatasourcesStep{}
 		case StepActionKustoEntityGroups:
 			step = &KustoEntityGroupsStep{}
-		case StepActionKustoScriptCleanup:
-			step = &KustoScriptCleanupStep{}
 		case StepActionIstioUpgrade:
 			step = &IstioUpgradeStep{}
 		default:
