@@ -37,6 +37,7 @@ import (
 
 	prowjobs "sigs.k8s.io/prow/pkg/apis/prowjobs/v1"
 	prowgangway "sigs.k8s.io/prow/pkg/gangway"
+	"sigs.k8s.io/prow/pkg/kube"
 	"sigs.k8s.io/yaml"
 
 	"github.com/Azure/ARO-Tools/tools/prow-job-executor/internal/retry"
@@ -284,7 +285,7 @@ const abortWindowSettleTime = time.Second + 5*time.Second
 // intended execution.
 //
 // AbortJob therefore bounds the window before sending the request: it enumerates
-// every execution of the target's job name in any state and skips the abort unless
+// executions with the target's stored job label in any state and skips the abort unless
 // the target is present and no execution the selector could match shares its
 // creation second. StartTime never changes after creation and a terminal job never
 // returns to pending, so an execution stamped in another second cannot enter the
@@ -378,7 +379,7 @@ func (c *Client) AbortJob(ctx context.Context, prowExecutionID string) error {
 	// Isolation check: the bulk API is region-blind, job-name-blind and
 	// second-precise, so aborting when another execution could share the window
 	// would cancel that execution too.
-	isolated, err := c.abortWindowIsIsolated(ctx, logger, job, prowExecutionID)
+	isolated, err := c.abortWindowIsIsolated(ctx, logger, job, prowExecutionID, refs)
 	if err != nil {
 		// If we cannot prove isolation we err on the side of caution and leave the
 		// job running rather than risk cancelling another execution.
@@ -415,18 +416,18 @@ func (c *Client) AbortJob(ctx context.Context, prowExecutionID string) error {
 	return nil
 }
 
-// abortWindowIsIsolated reports whether the target job is the only execution the
-// bulk selector could match in its one-second StartTime window. Executions are
-// enumerated in every state, because a sibling that is still queued shares the
-// creation-second StartTime and can become pending while Gangway processes the
-// request asynchronously. It returns false (with a clear log) when a sibling could
-// fall into the window, and an error when isolation cannot be proven, so the
-// caller can skip the abort instead of cancelling another job.
-func (c *Client) abortWindowIsIsolated(ctx context.Context, logger logr.Logger, job *prowjobs.ProwJob, prowExecutionID string) (bool, error) {
+// Checks whether any listed execution with the target's job label could match
+// the bulk selector in the same start second. It lists all states because a
+// queued sibling may become pending before Gangway applies the abort.
+func (c *Client) abortWindowIsIsolated(ctx context.Context, logger logr.Logger, job *prowjobs.ProwJob, prowExecutionID string, refs *prowgangway.Refs) (bool, error) {
 	targetSecond := job.Status.StartTime.Truncate(time.Second)
 	targetType := prowgangway.TranslateProwJobType(job.Spec.Type)
 
-	executions, err := c.ListExecutions(ctx, job.Spec.Job, prowgangway.JobExecutionStatus_JOB_EXECUTION_STATUS_UNSPECIFIED)
+	jobLabel := job.Labels[kube.ProwJobAnnotation]
+	if jobLabel == "" {
+		return false, fmt.Errorf("execution %s has no %s label", prowExecutionID, kube.ProwJobAnnotation)
+	}
+	executions, err := c.ListExecutions(ctx, jobLabel, prowgangway.JobExecutionStatus_JOB_EXECUTION_STATUS_UNSPECIFIED)
 	if err != nil {
 		return false, fmt.Errorf("failed to list concurrent executions of job %q: %w", job.Spec.Job, err)
 	}
@@ -462,7 +463,9 @@ func (c *Client) abortWindowIsIsolated(ctx context.Context, logger logr.Logger, 
 		if sibling.Spec.Cluster != job.Spec.Cluster {
 			continue
 		}
-		if !sameBulkSelectorRefs(sibling.Spec.Refs, job.Spec.Refs) {
+		// Gangway matches stored labels, which can come from ExtraRefs even when
+		// Spec.Refs is nil.
+		if sibling.Labels[kube.OrgLabel] != refs.GetOrg() || sibling.Labels[kube.RepoLabel] != refs.GetRepo() {
 			continue
 		}
 		if sibling.Status.StartTime.IsZero() {
@@ -502,16 +505,6 @@ func isTerminalExecutionStatus(status prowgangway.JobExecutionStatus) bool {
 	default:
 		return false
 	}
-}
-
-// sameBulkSelectorRefs reports whether two sets of refs match the org/repo part of
-// the bulk selector, so an execution of a different repository is not treated as a
-// collision.
-func sameBulkSelectorRefs(a, b *prowjobs.Refs) bool {
-	if a == nil || b == nil {
-		return a == b
-	}
-	return a.Org == b.Org && a.Repo == b.Repo
 }
 
 // listExecutionsBackoff bounds retries for ListExecutions. It is deliberately

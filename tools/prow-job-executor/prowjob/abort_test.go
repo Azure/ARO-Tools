@@ -31,6 +31,7 @@ import (
 
 	prowjobs "sigs.k8s.io/prow/pkg/apis/prowjobs/v1"
 	prowgangway "sigs.k8s.io/prow/pkg/gangway"
+	"sigs.k8s.io/prow/pkg/kube"
 	"sigs.k8s.io/yaml"
 )
 
@@ -129,7 +130,7 @@ func newAbortFixture(t *testing.T, jobs map[string]*prowjobs.ProwJob) *abortFixt
 			execs := &prowgangway.JobExecutions{}
 			if !f.emptyExecutionList.Load() {
 				for id, j := range f.jobs {
-					if j.Spec.Job != jobName {
+					if j.Labels[kube.ProwJobAnnotation] != jobName {
 						continue
 					}
 					st := prowgangway.TranslateProwJobStatus(&j.Status)
@@ -177,6 +178,9 @@ func (f *abortFixture) bulkRequests() int32 {
 
 func testJob(state prowjobs.ProwJobState, jobType prowjobs.ProwJobType, refs *prowjobs.Refs, start time.Time, region string) *prowjobs.ProwJob {
 	pj := &prowjobs.ProwJob{
+		ObjectMeta: metav1.ObjectMeta{
+			Labels: map[string]string{kube.ProwJobAnnotation: testJobName},
+		},
 		Spec: prowjobs.ProwJobSpec{
 			Job:     testJobName,
 			Type:    jobType,
@@ -187,6 +191,10 @@ func testJob(state prowjobs.ProwJobState, jobType prowjobs.ProwJobType, refs *pr
 			State: state,
 			URL:   "https://prow.ci.openshift.org/view/job",
 		},
+	}
+	if refs != nil {
+		pj.Labels[kube.OrgLabel] = refs.Org
+		pj.Labels[kube.RepoLabel] = refs.Repo
 	}
 	if region != "" {
 		pj.Annotations = map[string]string{ev2RolloutRegionAnnotation: region}
@@ -503,6 +511,34 @@ func TestAbortJobSkipsWhenExecutionListOmitsTarget(t *testing.T) {
 	}
 }
 
+func TestAbortJobUsesStoredJobLabel(t *testing.T) {
+	const longJobName = "branch-ci-Azure-ARO-HCP-main-e2e-integration-e2e-parallel-all-regions"
+	for _, tc := range []struct {
+		name     string
+		jobLabel string
+		wantBulk int32
+	}{
+		{name: "truncated label", jobLabel: longJobName[:63], wantBulk: 1},
+		{name: "missing label"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			target := testJob(prowjobs.PendingState, prowjobs.PostsubmitJob, postsubmitRefs(), settledStart(), "eastus")
+			target.Spec.Job = longJobName
+			delete(target.Labels, kube.ProwJobAnnotation)
+			if tc.jobLabel != "" {
+				target.Labels[kube.ProwJobAnnotation] = tc.jobLabel
+			}
+			f := newAbortFixture(t, map[string]*prowjobs.ProwJob{"target": target})
+			if err := f.client().AbortJob(testContext(), "target"); err != nil {
+				t.Fatal(err)
+			}
+			if got := f.bulkRequests(); got != tc.wantBulk {
+				t.Fatalf("bulk requests = %d, want %d", got, tc.wantBulk)
+			}
+		})
+	}
+}
+
 // TestAbortJobSkipsWhenSiblingHasNoStartTime verifies that an execution whose start
 // time cannot be read blocks the abort instead of being assumed out of the window.
 func TestAbortJobSkipsWhenSiblingHasNoStartTime(t *testing.T) {
@@ -553,6 +589,25 @@ func TestAbortJobIgnoresSiblingFromAnotherRepo(t *testing.T) {
 	}
 	if got := f.bulkRequests(); got != 1 {
 		t.Fatalf("expected exactly 1 bulk request despite a sibling from another repo, got %d", got)
+	}
+}
+
+func TestAbortJobSkipsSiblingWithMatchingStoredRefsLabels(t *testing.T) {
+	start := settledStart()
+	refs := postsubmitRefs()
+	sibling := testJob(prowjobs.PendingState, prowjobs.PostsubmitJob, nil, start, "westus")
+	sibling.Spec.ExtraRefs = []prowjobs.Refs{*refs}
+	sibling.Labels[kube.OrgLabel] = refs.Org
+	sibling.Labels[kube.RepoLabel] = refs.Repo
+	f := newAbortFixture(t, map[string]*prowjobs.ProwJob{
+		"target":  testJob(prowjobs.PendingState, prowjobs.PostsubmitJob, refs, start, "eastus"),
+		"sibling": sibling,
+	})
+	if err := f.client().AbortJob(testContext(), "target"); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.bulkRequests(); got != 0 {
+		t.Fatalf("bulk requests = %d, want none when a sibling matches the stored refs labels", got)
 	}
 }
 
