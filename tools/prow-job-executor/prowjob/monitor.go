@@ -89,6 +89,11 @@ func (e *EV2InfraRetryableError) Unwrap() error {
 	return e.Cause
 }
 
+// abortTimeout bounds the best-effort abort issued when monitoring is cancelled.
+// It must stay well within the process's shutdown grace period so the request can
+// be sent before the container is killed.
+const abortTimeout = 30 * time.Second
+
 // Monitor handles job execution and monitoring
 type Monitor struct {
 	client               *Client
@@ -98,6 +103,7 @@ type Monitor struct {
 	dryRun               bool
 	gatePromotion        bool
 	allowEV2Retry        bool
+	abortOnCancel        bool
 	maxAutoRetryFailures int
 
 	// checkRetryMarker fetches finished.json for a job's status URL and reports whether,
@@ -114,27 +120,57 @@ type Monitor struct {
 // more than one chance to recover before this gives up.
 const DefaultNotFoundGracePeriod = 30 * time.Minute
 
-// NewMonitor creates a new job monitor with the specified polling interval and timeout.
-// allowEV2Retry opts into checking a failed job's finished.json metadata and, if it marks
-// the failure as safe to retry (see AROSLSRE-1721), failing with EV2RetryableError instead
-// of a plain JobFailedError - so the EV2 gating step's automatedRetry re-runs the whole
-// step, rather than prow-job-executor resubmitting the job itself. It has no effect unless
-// gatePromotion is also true. maxAutoRetryFailures caps how many failed tests a run may
-// have (all labeled allow-retry) and still qualify; pass DefaultMaxEV2AutoRetryFailures
-// unless a caller wants to tune it without an ARO-HCP rebuild. notFoundGracePeriod bounds
-// how long a consecutive run of 404s from GetJobStatus is tolerated before the monitor
-// gives up on the job (see DefaultNotFoundGracePeriod); pass that constant unless a caller
-// wants to tune it.
-func NewMonitor(client *Client, pollInterval, timeout, notFoundGracePeriod time.Duration, dryRun, gatePromotion, allowEV2Retry bool, maxAutoRetryFailures int) *Monitor {
+// MonitorConfig carries the settings a Monitor uses to poll a Prow job and, on caller
+// cancellation, to abort it. It is a struct rather than a parameter list because the
+// flags are all optional booleans and durations, and a named field keeps a caller from
+// silently passing one in the wrong position.
+type MonitorConfig struct {
+	// PollInterval is how often the job status is polled. Must be greater than zero;
+	// Validate() enforces that for the CLI paths.
+	PollInterval time.Duration
+	// Timeout bounds the whole monitoring window. Reaching it is reported as a timeout
+	// and deliberately does not abort the Prow job, unlike a caller cancellation.
+	Timeout time.Duration
+	// NotFoundGracePeriod bounds how long a consecutive run of 404s from GetJobStatus
+	// is tolerated before the monitor gives up on the job (see
+	// DefaultNotFoundGracePeriod); pass that constant unless a caller wants to tune it.
+	NotFoundGracePeriod time.Duration
+	// DryRun logs the submission and returns without submitting the job.
+	DryRun bool
+	// GatePromotion makes a non-success job state a failure for the caller instead of
+	// being ignored as an unexpected state.
+	GatePromotion bool
+	// AllowEV2Retry opts into checking a failed job's finished.json metadata and, if it
+	// marks the failure as safe to retry (see AROSLSRE-1721), failing with
+	// EV2RetryableError instead of a plain JobFailedError - so the EV2 gating step's
+	// automatedRetry re-runs the whole step, rather than prow-job-executor resubmitting
+	// the job itself. It has no effect unless GatePromotion is also set.
+	AllowEV2Retry bool
+	// AbortOnCancel aborts the running Prow job when the caller's context is
+	// cancelled, e.g. EV2 sends SIGTERM because the rollout was cancelled. Off by
+	// default: the Gangway bulk abort cannot target one execution, so a different
+	// job of the same repository and type created in the same second can be
+	// aborted as well.
+	AbortOnCancel bool
+	// MaxAutoRetryFailures caps how many failed tests a run may have (all labeled
+	// allow-retry) and still qualify for the EV2 auto-retry; pass
+	// DefaultMaxEV2AutoRetryFailures unless a caller wants to tune it without an ARO-HCP
+	// rebuild.
+	MaxAutoRetryFailures int
+}
+
+// NewMonitor creates a new job monitor from config.
+func NewMonitor(client *Client, config MonitorConfig) *Monitor {
 	return &Monitor{
 		client:               client,
-		pollInterval:         pollInterval,
-		timeout:              timeout,
-		notFoundGracePeriod:  notFoundGracePeriod,
-		dryRun:               dryRun,
-		gatePromotion:        gatePromotion,
-		allowEV2Retry:        allowEV2Retry,
-		maxAutoRetryFailures: maxAutoRetryFailures,
+		pollInterval:         config.PollInterval,
+		timeout:              config.Timeout,
+		notFoundGracePeriod:  config.NotFoundGracePeriod,
+		dryRun:               config.DryRun,
+		gatePromotion:        config.GatePromotion,
+		allowEV2Retry:        config.AllowEV2Retry,
+		abortOnCancel:        config.AbortOnCancel,
+		maxAutoRetryFailures: config.MaxAutoRetryFailures,
 		checkRetryMarker:     jobAllowsEV2Retry,
 	}
 }
@@ -157,7 +193,8 @@ type JobOutcome struct {
 	JobURL string
 }
 
-// WaitForCompletion polls job status until completion.
+// WaitForCompletion polls job status until completion. Cancellation of ctx is
+// treated as a signal to abort the Prow job when abortOnCancel is set.
 func (m *Monitor) WaitForCompletion(ctx context.Context, logger logr.Logger, prowExecutionID string) error {
 	return m.waitForCompletion(ctx, logger, prowExecutionID).Err
 }
@@ -166,7 +203,11 @@ func (m *Monitor) WaitForCompletion(ctx context.Context, logger logr.Logger, pro
 // that need to distinguish a retry-eligible job failure (ExecuteAndWait) can check
 // outcome.Retryable directly, without control flow via typed-error inspection.
 func (m *Monitor) waitForCompletion(ctx context.Context, logger logr.Logger, prowExecutionID string) JobOutcome {
-	ctx, cancel := context.WithTimeout(ctx, m.timeout)
+	// Bound monitoring by the configured timeout while keeping a handle on the
+	// caller's context, so an external cancellation (e.g. EV2/ACI sending SIGTERM
+	// when the rollout is cancelled) can be told apart from our own timeout.
+	parent := ctx
+	monCtx, cancel := context.WithTimeout(parent, m.timeout)
 	defer cancel()
 
 	// Create ticker for polling interval
@@ -182,8 +223,11 @@ func (m *Monitor) waitForCompletion(ctx context.Context, logger logr.Logger, pro
 
 	// Check status immediately, then poll at intervals
 	for {
-		job, err := m.client.GetJobStatus(ctx, prowExecutionID)
-		if err != nil {
+		job, err := m.client.GetJobStatus(monCtx, prowExecutionID)
+		// A fetch cut short by cancellation or by our own timeout is reported by the
+		// select below, not as a status fetch failure, so it leaves both branches below
+		// untouched and falls through to it.
+		if err != nil && monCtx.Err() == nil {
 			if IsNotFoundError(err) {
 				if notFoundSince.IsZero() {
 					notFoundSince = time.Now()
@@ -200,20 +244,22 @@ func (m *Monitor) waitForCompletion(ctx context.Context, logger logr.Logger, pro
 			} else {
 				logger.Error(err, "Failed to get job status after retries, will continue polling")
 			}
-		} else {
+		} else if err == nil {
 			notFoundSince = time.Time{}
 			status := string(job.Status.State)
-			logger = logger.WithValues(
+			// Derive a per-poll logger instead of re-wrapping logger, so repeated
+			// polls don't stack duplicate key/value pairs onto every later line.
+			jobLogger := logger.WithValues(
 				"prowExecutionID", prowExecutionID,
 				"status", status,
 				"jobName", job.Spec.Job,
 				"prowUrl", job.Status.URL,
 			)
-			logger.Info("Job status update")
+			jobLogger.Info("Job status update")
 
 			switch status {
 			case string(prowjobs.SuccessState):
-				logger.Info("Job completed successfully")
+				jobLogger.Info("Job completed successfully")
 				return JobOutcome{}
 			case string(prowjobs.FailureState):
 				if m.gatePromotion {
@@ -223,7 +269,7 @@ func (m *Monitor) waitForCompletion(ctx context.Context, logger logr.Logger, pro
 						JobURL:    job.Status.URL,
 					}
 				} else {
-					logger.Info("Unexpected job state, but gating is not requested.")
+					jobLogger.Info("Unexpected job state, but gating is not requested.")
 					return JobOutcome{}
 				}
 			case string(prowjobs.ErrorState):
@@ -233,7 +279,7 @@ func (m *Monitor) waitForCompletion(ctx context.Context, logger logr.Logger, pro
 						JobURL: job.Status.URL,
 					}
 				} else {
-					logger.Info("Unexpected job state, but gating is not requested.")
+					jobLogger.Info("Unexpected job state, but gating is not requested.")
 					return JobOutcome{}
 				}
 			case string(prowjobs.AbortedState):
@@ -243,14 +289,21 @@ func (m *Monitor) waitForCompletion(ctx context.Context, logger logr.Logger, pro
 						JobURL: job.Status.URL,
 					}
 				} else {
-					logger.Info("Unexpected job state, but gating is not requested.")
+					jobLogger.Info("Unexpected job state, but gating is not requested.")
 					return JobOutcome{}
 				}
 			}
 		}
 
 		select {
-		case <-ctx.Done():
+		case <-monCtx.Done():
+			// Distinguish caller cancellation (rollout cancelled) from the monitor's
+			// own timeout and from a deadline on the parent: only an explicit
+			// cancellation should abort the Prow job.
+			if parent.Err() == context.Canceled {
+				m.handleCancellation(parent, logger, prowExecutionID)
+				return JobOutcome{Err: fmt.Errorf("job monitoring cancelled for job %s: %w", prowExecutionID, context.Cause(parent))}
+			}
 			if job != nil {
 				return JobOutcome{
 					Err:    fmt.Errorf("job monitoring timed out after %v - job %s may still be running, check Prow UI: %s", m.timeout, prowExecutionID, job.Status.URL),
@@ -261,6 +314,30 @@ func (m *Monitor) waitForCompletion(ctx context.Context, logger logr.Logger, pro
 		case <-ticker.C:
 			// Continue to next iteration
 		}
+	}
+}
+
+// handleCancellation makes a best-effort attempt to abort the Prow job after the
+// monitoring context was cancelled by the caller (rollout cancellation). The
+// abort runs on a fresh, short-lived context derived from the cancelled parent
+// (values preserved, cancellation dropped) so the request can still be sent
+// during the process's shutdown grace period.
+func (m *Monitor) handleCancellation(parent context.Context, logger logr.Logger, prowExecutionID string) {
+	if !m.abortOnCancel {
+		logger.Info("Monitoring cancelled; abort-on-cancel disabled, leaving Prow job running", "prowExecutionID", prowExecutionID)
+		return
+	}
+
+	logger.Info("Monitoring cancelled; handling Prow job abort", "prowExecutionID", prowExecutionID)
+	// Derive a fresh, short-lived context (values preserved, cancellation dropped)
+	// and re-attach the logger explicitly: the client methods extract it via
+	// logr.FromContext, so the abort must not depend on the parent carrying one.
+	abortCtx, cancel := context.WithTimeout(context.WithoutCancel(parent), abortTimeout)
+	abortCtx = logr.NewContext(abortCtx, logger)
+	defer cancel()
+
+	if err := m.client.AbortJob(abortCtx, prowExecutionID); err != nil {
+		logger.Error(err, "Failed to abort Prow job after cancellation", "prowExecutionID", prowExecutionID)
 	}
 }
 
