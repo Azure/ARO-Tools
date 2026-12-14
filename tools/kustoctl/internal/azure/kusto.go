@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"regexp"
+	"strings"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/arm"
@@ -53,6 +54,40 @@ var (
 	tagKeyPattern   = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9._-]*$`)
 	tagValuePattern = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
 )
+
+// subscriptionIDPattern and resourceGroupPattern restrict the resource group
+// scope before the name is interpolated into a Resource Graph query. Azure
+// resource group names are 1-90 letters, digits, underscores, hyphens, periods
+// and parentheses that do not end in a period; non-ASCII letters, which Azure
+// also allows, are rejected to keep the query free of injection risk.
+var (
+	subscriptionIDPattern = regexp.MustCompile(`^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$`)
+	resourceGroupPattern  = regexp.MustCompile(`^[A-Za-z0-9_.()-]{0,89}[A-Za-z0-9_()-]$`)
+)
+
+// ValidateResourceGroupScope checks that a subscription ID and resource group
+// name are well formed and safe to use in a Resource Graph query.
+func ValidateResourceGroupScope(subscriptionID, resourceGroup string) error {
+	if !subscriptionIDPattern.MatchString(subscriptionID) {
+		return fmt.Errorf("invalid subscription ID %q; must be a GUID", subscriptionID)
+	}
+	if !resourceGroupPattern.MatchString(resourceGroup) {
+		return fmt.Errorf("invalid resource group name %q; must be 1-90 letters, digits, underscores, hyphens, periods or parentheses, not ending in a period", resourceGroup)
+	}
+	return nil
+}
+
+// ResourceGroupCluster is a Kusto cluster found in a resource group regardless
+// of its discovery tags, with the provisioning state Resource Graph reports.
+type ResourceGroupCluster struct {
+	Name              string
+	ID                string
+	ProvisioningState string
+	// SelectionTag and Environment are the cluster's values for the discovery
+	// config's TagKey and ScopeTagKey tags, empty when a tag is absent.
+	SelectionTag string
+	Environment  string
+}
 
 // KustoDiscoveryConfig selects which resource tags identify and scope the Kusto
 // clusters to sync. It defaults to the ARO-HCP tags (aroHCPPurpose to mark a
@@ -96,6 +131,17 @@ func (cfg KustoDiscoveryConfig) Validate() error {
 		return fmt.Errorf("invalid tag value %q; must match %s", cfg.TagValue, tagValuePattern.String())
 	}
 	return nil
+}
+
+// MatchesSelectionTag reports whether discovery selects a cluster whose
+// selection tag (TagKey) has the given value, mirroring the discovery query:
+// any non-empty value matches unless TagValue requires a specific one, which is
+// compared case-insensitively.
+func (cfg KustoDiscoveryConfig) MatchesSelectionTag(value string) bool {
+	if cfg.TagValue != "" {
+		return strings.EqualFold(value, cfg.TagValue)
+	}
+	return value != ""
 }
 
 // ResourceGraphKustoDiscoveryClient discovers Kusto clusters using Azure Resource Graph.
@@ -159,13 +205,112 @@ func (c *ResourceGraphKustoDiscoveryClient) DiscoverKustoClusters(ctx context.Co
 	if err != nil {
 		return nil, err
 	}
-	format := armresourcegraph.ResultFormatObjectArray
+
+	rows, err := c.queryRows(ctx, query, nil)
+	if err != nil {
+		return nil, err
+	}
 
 	var clusters []KustoCluster
+	for _, m := range rows {
+		cluster := KustoCluster{}
+		if v, ok := m["name"].(string); ok {
+			cluster.Name = v
+		}
+		if v, ok := m["location"].(string); ok {
+			cluster.Location = v
+		}
+		if v, ok := m["uri"].(string); ok {
+			cluster.URI = v
+		}
+		if v, ok := m["id"].(string); ok {
+			cluster.ID = v
+		}
+		if v, ok := m["environment"].(string); ok {
+			cluster.Environment = v
+		}
+
+		if cluster.Name == "" || cluster.Location == "" || cluster.URI == "" {
+			return nil, fmt.Errorf("discovered cluster has missing fields: name=%q location=%q uri=%q id=%q", cluster.Name, cluster.Location, cluster.URI, cluster.ID)
+		}
+
+		clusters = append(clusters, cluster)
+	}
+
+	return clusters, nil
+}
+
+// resourceGroupClustersQuery builds the Azure Resource Graph query that lists
+// every Kusto cluster in a resource group, in any provisioning state and
+// regardless of tags, projecting the discovery tags so the caller can tell
+// whether discovery would select each cluster. The subscription is applied as
+// the query scope, so only the validated tag keys and resource group name are
+// interpolated.
+func resourceGroupClustersQuery(cfg KustoDiscoveryConfig, resourceGroup string) (string, error) {
+	cfg = cfg.WithDefaults()
+	if err := cfg.Validate(); err != nil {
+		return "", err
+	}
+	if !resourceGroupPattern.MatchString(resourceGroup) {
+		return "", fmt.Errorf("invalid resource group name %q", resourceGroup)
+	}
+	return fmt.Sprintf("resources | where type =~ 'microsoft.kusto/clusters' and resourceGroup =~ '%s' | project name, id, provisioningState=tostring(properties.provisioningState), selectionTag=tostring(tags['%s']), environment=tostring(tags['%s'])", resourceGroup, cfg.TagKey, cfg.ScopeTagKey), nil
+}
+
+// ListKustoClustersInResourceGroup returns every Kusto cluster Resource Graph
+// has indexed in the given resource group, whether or not it carries the
+// discovery tags or has finished provisioning.
+func (c *ResourceGraphKustoDiscoveryClient) ListKustoClustersInResourceGroup(ctx context.Context, subscriptionID, resourceGroup string) ([]ResourceGroupCluster, error) {
+	if err := ValidateResourceGroupScope(subscriptionID, resourceGroup); err != nil {
+		return nil, err
+	}
+	query, err := resourceGroupClustersQuery(c.cfg, resourceGroup)
+	if err != nil {
+		return nil, err
+	}
+
+	rows, err := c.queryRows(ctx, query, []*string{&subscriptionID})
+	if err != nil {
+		return nil, err
+	}
+
+	var clusters []ResourceGroupCluster
+	for _, m := range rows {
+		cluster := ResourceGroupCluster{}
+		if v, ok := m["name"].(string); ok {
+			cluster.Name = v
+		}
+		if v, ok := m["id"].(string); ok {
+			cluster.ID = v
+		}
+		if v, ok := m["provisioningState"].(string); ok {
+			cluster.ProvisioningState = v
+		}
+		if v, ok := m["selectionTag"].(string); ok {
+			cluster.SelectionTag = v
+		}
+		if v, ok := m["environment"].(string); ok {
+			cluster.Environment = v
+		}
+		if cluster.Name == "" {
+			return nil, fmt.Errorf("resource group cluster has missing name: id=%q", cluster.ID)
+		}
+		clusters = append(clusters, cluster)
+	}
+	return clusters, nil
+}
+
+// queryRows runs a Resource Graph query, optionally scoped to subscriptions,
+// and returns every row across all result pages.
+func (c *ResourceGraphKustoDiscoveryClient) queryRows(ctx context.Context, query string, subscriptions []*string) ([]map[string]any, error) {
+	format := armresourcegraph.ResultFormatObjectArray
+
+	var rows []map[string]any
 	var skipToken *string
 	for {
 		result, err := c.client.Resources(ctx, armresourcegraph.QueryRequest{
-			Query: &query,
+			Query:         &query,
+			Subscriptions: subscriptions,
 			Options: &armresourcegraph.QueryRequestOptions{
 				ResultFormat: &format,
 				SkipToken:    skipToken,
@@ -175,47 +320,23 @@ func (c *ResourceGraphKustoDiscoveryClient) DiscoverKustoClusters(ctx context.Co
 			return nil, fmt.Errorf("failed to query Resource Graph: %w", err)
 		}
 
-		rows, ok := result.Data.([]any)
+		data, ok := result.Data.([]any)
 		if !ok {
 			raw, _ := json.Marshal(result.Data)
 			return nil, fmt.Errorf("unexpected Resource Graph result type: %T (raw: %s)", result.Data, string(raw))
 		}
 
-		for _, row := range rows {
+		for _, row := range data {
 			m, ok := row.(map[string]any)
 			if !ok {
 				return nil, fmt.Errorf("unexpected row type: %T", row)
 			}
-
-			cluster := KustoCluster{}
-			if v, ok := m["name"].(string); ok {
-				cluster.Name = v
-			}
-			if v, ok := m["location"].(string); ok {
-				cluster.Location = v
-			}
-			if v, ok := m["uri"].(string); ok {
-				cluster.URI = v
-			}
-			if v, ok := m["id"].(string); ok {
-				cluster.ID = v
-			}
-			if v, ok := m["environment"].(string); ok {
-				cluster.Environment = v
-			}
-
-			if cluster.Name == "" || cluster.Location == "" || cluster.URI == "" {
-				return nil, fmt.Errorf("discovered cluster has missing fields: name=%q location=%q uri=%q id=%q", cluster.Name, cluster.Location, cluster.URI, cluster.ID)
-			}
-
-			clusters = append(clusters, cluster)
+			rows = append(rows, m)
 		}
 
 		skipToken = result.SkipToken
 		if skipToken == nil || *skipToken == "" {
-			break
+			return rows, nil
 		}
 	}
-
-	return clusters, nil
 }

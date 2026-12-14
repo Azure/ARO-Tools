@@ -71,6 +71,15 @@ type RawSyncOptions struct {
 	TagKey      string
 	TagValue    string
 	ScopeTagKey string
+	// TargetSubscriptionID and TargetResourceGroup optionally restrict which
+	// clusters the entity groups are written to. Membership still spans every
+	// discovered cluster, but only the discovered clusters in this resource group
+	// are updated, so a regional rollout step changes only the cluster it
+	// deployed and does not depend on other regions having deployed the same
+	// databases yet. Both must be set together; when unset, every discovered
+	// cluster is updated.
+	TargetSubscriptionID string
+	TargetResourceGroup  string
 }
 
 type validatedSyncOptions struct {
@@ -88,8 +97,11 @@ type ValidatedSyncOptions struct {
 // CompletedSyncOptions represents the final, fully initialized configuration.
 type CompletedSyncOptions struct {
 	*validatedSyncOptions
-	cred     azcore.TokenCredential
+	cred azcore.TokenCredential
+	// clusters are the entity-group members; targets are the members the
+	// entity groups are written to.
 	clusters []kustoazure.KustoCluster
+	targets  []kustoazure.KustoCluster
 }
 
 // DefaultSyncOptions returns a new RawSyncOptions with default values.
@@ -112,6 +124,8 @@ func BindSyncOptions(opts *RawSyncOptions, cmd *cobra.Command) error {
 	flags.StringVar(&opts.TagKey, "tag-key", opts.TagKey, "resource tag key that marks a Kusto cluster as a sync target (default aroHCPPurpose)")
 	flags.StringVar(&opts.TagValue, "tag-value", opts.TagValue, "optional required value for the selection tag; when empty, presence of the key is sufficient")
 	flags.StringVar(&opts.ScopeTagKey, "env-tag-key", opts.ScopeTagKey, "resource tag key whose value identifies a cluster's environment, matched against --env-tag-value (default aroHCPEnvironment)")
+	flags.StringVar(&opts.TargetSubscriptionID, "target-subscription-id", opts.TargetSubscriptionID, "subscription ID of --target-resource-group (requires --target-resource-group)")
+	flags.StringVar(&opts.TargetResourceGroup, "target-resource-group", opts.TargetResourceGroup, "write the entity groups only to the discovered clusters in this resource group, such as the one a regional rollout step deployed; membership still spans every discovered cluster (requires --target-subscription-id; when unset, every discovered cluster is updated)")
 
 	_ = cmd.MarkFlagRequired("entity-group")
 	return nil
@@ -193,6 +207,15 @@ func (o *RawSyncOptions) Validate(_ context.Context) (*ValidatedSyncOptions, err
 		return nil, fmt.Errorf("invalid --env-tag-value %q; must match [A-Za-z0-9_-]+", o.Environment)
 	}
 
+	if (o.TargetSubscriptionID == "") != (o.TargetResourceGroup == "") {
+		return nil, fmt.Errorf("--target-subscription-id and --target-resource-group must both be set, or both unset")
+	}
+	if o.TargetResourceGroup != "" {
+		if err := kustoazure.ValidateResourceGroupScope(o.TargetSubscriptionID, o.TargetResourceGroup); err != nil {
+			return nil, fmt.Errorf("invalid write target (--target-subscription-id, --target-resource-group): %w", err)
+		}
+	}
+
 	discoveryConfig := kustoazure.KustoDiscoveryConfig{
 		TagKey:      o.TagKey,
 		TagValue:    o.TagValue,
@@ -259,12 +282,40 @@ func (o *ValidatedSyncOptions) Complete(ctx context.Context) (*CompletedSyncOpti
 		return nil, fmt.Errorf("failed to discover Kusto clusters: %w", err)
 	}
 
-	clusters, err := selectClustersForEnvironment(allClusters, o.Environment, o.discoveryConfig.ScopeTagKey)
+	members, targets, err := o.selectSyncClusters(ctx, discoveryClient, allClusters)
 	if err != nil {
 		return nil, err
 	}
 
-	if len(clusters) == 0 {
+	return &CompletedSyncOptions{
+		validatedSyncOptions: o.validatedSyncOptions,
+		cred:                 cred,
+		clusters:             members,
+		targets:              targets,
+	}, nil
+}
+
+// selectSyncClusters scopes the discovered clusters to the configured
+// environment and returns the entity-group members and the members the entity
+// groups are written to.
+func (o *ValidatedSyncOptions) selectSyncClusters(ctx context.Context, lister resourceGroupClusterLister, discovered []kustoazure.KustoCluster) ([]kustoazure.KustoCluster, []kustoazure.KustoCluster, error) {
+	members, err := selectClustersForEnvironment(discovered, o.Environment, o.discoveryConfig.ScopeTagKey)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	// A targeted run resolves its target even when discovery found no members,
+	// so a target that discovery cannot see yet fails as retryable and a target
+	// outside the discovery scope is a no-op.
+	if o.TargetResourceGroup != "" {
+		targets, err := o.resolveTargetClusters(ctx, lister, members)
+		if err != nil {
+			return nil, nil, err
+		}
+		return members, targets, nil
+	}
+
+	if len(members) == 0 {
 		scope := ""
 		if o.Environment != "" {
 			scope = fmt.Sprintf(" and %s=%q", o.discoveryConfig.ScopeTagKey, o.Environment)
@@ -273,14 +324,87 @@ func (o *ValidatedSyncOptions) Complete(ctx context.Context) (*CompletedSyncOpti
 		if o.discoveryConfig.TagValue != "" {
 			selector = fmt.Sprintf("%s=%q tag", o.discoveryConfig.TagKey, o.discoveryConfig.TagValue)
 		}
-		return nil, fmt.Errorf("no Kusto clusters found with %s%s; verify the identity has Reader access and clusters are tagged", selector, scope)
+		return nil, nil, fmt.Errorf("no Kusto clusters found with %s%s; verify the identity has Reader access and clusters are tagged", selector, scope)
+	}
+	return members, members, nil
+}
+
+// targetNotReady prefixes errors that clear once Resource Graph reflects the
+// target cluster's deployment, so pipelines can retry on it.
+const targetNotReady = "target Kusto cluster is not ready"
+
+// resourceGroupClusterLister lists the Kusto clusters in a resource group.
+type resourceGroupClusterLister interface {
+	ListKustoClustersInResourceGroup(ctx context.Context, subscriptionID, resourceGroup string) ([]kustoazure.ResourceGroupCluster, error)
+}
+
+// resolveTargetClusters returns the members in the target resource group, which
+// are the only clusters the entity groups are written to.
+//
+// When no member is in the target resource group, the resource group is looked
+// up directly to tell the causes apart. The sync fails with a retryable error
+// while a cluster there is missing, still provisioning, or within the discovery
+// scope but absent from discovery (Resource Graph caught up after discovery
+// ran), so the step's own cluster is never silently skipped. Only when every
+// cluster there is provisioned and excluded by the discovery tags, for example
+// by a narrower geography, is there nothing to write.
+func (o *ValidatedSyncOptions) resolveTargetClusters(ctx context.Context, lister resourceGroupClusterLister, members []kustoazure.KustoCluster) ([]kustoazure.KustoCluster, error) {
+	subscriptionID, resourceGroup := o.TargetSubscriptionID, o.TargetResourceGroup
+	targets, err := selectTargetClusters(members, subscriptionID, resourceGroup)
+	if err != nil {
+		return nil, err
+	}
+	if len(targets) > 0 {
+		return targets, nil
 	}
 
-	return &CompletedSyncOptions{
-		validatedSyncOptions: o.validatedSyncOptions,
-		cred:                 cred,
-		clusters:             clusters,
-	}, nil
+	found, err := lister.ListKustoClustersInResourceGroup(ctx, subscriptionID, resourceGroup)
+	if err != nil {
+		return nil, fmt.Errorf("failed to list Kusto clusters in target resource group %q: %w", resourceGroup, err)
+	}
+	if len(found) == 0 {
+		return nil, fmt.Errorf("%s: no Kusto cluster found in resource group %q of subscription %q; it may not be deployed yet, Resource Graph may not have indexed it, or the identity may lack Reader access", targetNotReady, resourceGroup, subscriptionID)
+	}
+
+	var excluded, notReady []string
+	for _, c := range found {
+		switch {
+		case !strings.EqualFold(c.ProvisioningState, "Succeeded"):
+			notReady = append(notReady, fmt.Sprintf("%s (provisioning state %q)", c.Name, c.ProvisioningState))
+		case !o.discoveryConfig.MatchesSelectionTag(c.SelectionTag):
+			excluded = append(excluded, c.Name)
+		case o.Environment != "" && !envPattern.MatchString(c.Environment):
+			notReady = append(notReady, fmt.Sprintf("%s (missing a valid %s tag)", c.Name, o.discoveryConfig.ScopeTagKey))
+		case o.Environment != "" && !strings.EqualFold(c.Environment, o.Environment):
+			excluded = append(excluded, c.Name)
+		default:
+			notReady = append(notReady, fmt.Sprintf("%s (within the discovery scope but not yet discovered)", c.Name))
+		}
+	}
+	if len(notReady) > 0 {
+		sort.Strings(notReady)
+		return nil, fmt.Errorf("%s: discovery has not caught up with resource group %q: %s", targetNotReady, resourceGroup, strings.Join(notReady, ", "))
+	}
+
+	sort.Strings(excluded)
+	logr.FromContextOrDiscard(ctx).Info("target resource group has no entity-group member; its clusters are outside the discovery scope, so no entity groups are written", "resourceGroup", resourceGroup, "clusters", excluded)
+	return nil, nil
+}
+
+// selectTargetClusters returns the members whose resource ID is in the given
+// subscription and resource group, compared case-insensitively.
+func selectTargetClusters(members []kustoazure.KustoCluster, subscriptionID, resourceGroup string) ([]kustoazure.KustoCluster, error) {
+	var targets []kustoazure.KustoCluster
+	for _, c := range members {
+		id, err := arm.ParseResourceID(c.ID)
+		if err != nil {
+			return nil, fmt.Errorf("discovered cluster %s has invalid resource ID %q: %w", c.Name, c.ID, err)
+		}
+		if strings.EqualFold(id.SubscriptionID, subscriptionID) && strings.EqualFold(id.ResourceGroupName, resourceGroup) {
+			targets = append(targets, c)
+		}
+	}
+	return targets, nil
 }
 
 // selectClustersForEnvironment scopes discovered clusters to a single ARO-HCP
@@ -347,13 +471,18 @@ func (o *RawSyncOptions) Run(ctx context.Context) error {
 func (o *CompletedSyncOptions) execute(ctx context.Context) error {
 	logger := logr.FromContextOrDiscard(ctx)
 
+	if len(o.targets) == 0 {
+		logger.Info("no target clusters; no entity groups written", "clusters", len(o.clusters))
+		return nil
+	}
+
 	clusters := o.clusters
 
 	sort.Slice(clusters, func(i, j int) bool {
 		return clusters[i].Name < clusters[j].Name
 	})
 
-	logger.Info("syncing entity groups", "clusters", len(clusters), "entityGroups", len(o.entityGroups))
+	logger.Info("syncing entity groups", "clusters", len(clusters), "targets", len(o.targets), "entityGroups", len(o.entityGroups))
 
 	// Validate all discovered URIs are valid https URLs
 	for _, cluster := range clusters {
@@ -379,13 +508,18 @@ func (o *CompletedSyncOptions) execute(ctx context.Context) error {
 		built = append(built, builtGroup{eg: eg, kqlStmt: stmt})
 	}
 
-	// Execute on every cluster, collecting errors so one cluster's failure
-	// does not prevent reconciling the others.
+	targets := o.targets
+	sort.Slice(targets, func(i, j int) bool {
+		return targets[i].Name < targets[j].Name
+	})
+
+	// Execute on every target cluster, collecting errors so one cluster's
+	// failure does not prevent reconciling the others.
 	// One client per cluster, reused for all entity groups on that cluster.
 	const perClusterTimeout = 30 * time.Second
 	var succeeded []string
 	var errs []error
-	for _, cluster := range clusters {
+	for _, cluster := range targets {
 		clusterCtx, cancel := context.WithTimeout(ctx, perClusterTimeout)
 
 		client, err := newKustoClient(cluster.URI, o.cred)
@@ -414,7 +548,7 @@ func (o *CompletedSyncOptions) execute(ctx context.Context) error {
 		}
 	}
 
-	logger.Info("entity group sync finished", "clusters", len(clusters), "succeeded", len(succeeded), "failed", len(errs))
+	logger.Info("entity group sync finished", "targets", len(targets), "succeeded", len(succeeded), "failed", len(errs))
 
 	if len(errs) > 0 {
 		return fmt.Errorf("sync completed with %d error(s) (succeeded: %v):\n%w", len(errs), succeeded, errors.Join(errs...))

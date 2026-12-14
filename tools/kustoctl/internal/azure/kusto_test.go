@@ -97,3 +97,67 @@ func TestKustoDiscoveryQueryRejectsInjection(t *testing.T) {
 		})
 	}
 }
+
+func TestValidateResourceGroupScope(t *testing.T) {
+	const subscriptionID = "00000000-0000-0000-0000-000000000001"
+	cases := []struct {
+		name           string
+		subscriptionID string
+		resourceGroup  string
+		wantErr        bool
+	}{
+		{"valid", subscriptionID, "hcp-kusto-int-us", false},
+		{"periods and parentheses", subscriptionID, "rg.(test)_1", false},
+		{"90 characters", subscriptionID, strings.Repeat("a", 90), false},
+		{"91 characters", subscriptionID, strings.Repeat("a", 91), true},
+		{"trailing period", subscriptionID, "rg.", true},
+		{"empty resource group", subscriptionID, "", true},
+		{"quote", subscriptionID, "rg' or '1'=='1", true},
+		{"slash", subscriptionID, "rg/other", true},
+		{"subscription not a GUID", "not-a-guid", "rg", true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := ValidateResourceGroupScope(tc.subscriptionID, tc.resourceGroup)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("ValidateResourceGroupScope(%q, %q) error = %v, wantErr %v", tc.subscriptionID, tc.resourceGroup, err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestResourceGroupClustersQuery(t *testing.T) {
+	query, err := resourceGroupClustersQuery(KustoDiscoveryConfig{}, "hcp-kusto-int-us")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	filters, projection, ok := strings.Cut(query, "| project")
+	if !ok {
+		t.Fatalf("expected a projection, got: %s", query)
+	}
+	if !strings.Contains(filters, "type =~ 'microsoft.kusto/clusters' and resourceGroup =~ 'hcp-kusto-int-us'") {
+		t.Fatalf("expected Kusto cluster and resource group filters, got: %s", query)
+	}
+	// Clusters that lack the discovery tags or are still provisioning must be
+	// listed so the caller can tell a missing target from an excluded one; the
+	// tags are projected, never filtered on.
+	if strings.Contains(filters, "tags[") || strings.Contains(filters, "Succeeded") {
+		t.Fatalf("did not expect tag or provisioning-state filters, got: %s", query)
+	}
+	for _, want := range []string{
+		"provisioningState=tostring(properties.provisioningState)",
+		"selectionTag=tostring(tags['aroHCPPurpose'])",
+		"environment=tostring(tags['aroHCPEnvironment'])",
+	} {
+		if !strings.Contains(projection, want) {
+			t.Fatalf("expected projection %q, got: %s", want, query)
+		}
+	}
+
+	if _, err := resourceGroupClustersQuery(KustoDiscoveryConfig{}, "rg' or '1'=='1"); err == nil {
+		t.Fatal("expected error for a resource group name containing a quote")
+	}
+	if _, err := resourceGroupClustersQuery(KustoDiscoveryConfig{TagKey: "x'] or '1'=='1"}, "rg"); err == nil {
+		t.Fatal("expected error for a tag key containing a quote")
+	}
+}
