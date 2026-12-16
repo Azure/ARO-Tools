@@ -413,7 +413,7 @@ func (o *CompletedSyncOptions) execute(ctx context.Context) error {
 	}
 	errs = append(errs, missingDatabases(built, skipped, len(clusters))...)
 
-	logger.Info("entity group sync finished", "clusters", len(clusters), "succeeded", len(succeeded), "failed", len(errs))
+	logger.Info("entity group sync finished", "clusters", len(clusters), "succeeded", len(succeeded), "failed", len(errs), "skipped", skipped)
 
 	if len(errs) > 0 {
 		return fmt.Errorf("sync completed with %d error(s) (succeeded: %v):\n%w", len(errs), succeeded, errors.Join(errs...))
