@@ -699,6 +699,80 @@ func TestKustoScriptCleanupSchemaValidation(t *testing.T) {
 	}
 }
 
+func TestKustoCleanPermissionsSchemaValidation(t *testing.T) {
+	const schemaErr = "pipeline is not compliant with schema pipeline.schema.v1"
+	for _, tc := range []struct {
+		name   string
+		mutate func(map[string]interface{})
+		err    string
+	}{
+		{name: "valid minimal"},
+		{name: "valid tenant selector only", mutate: func(s map[string]interface{}) { s["tenantId"] = "11111111-2222-3333-4444-555555555555" }},
+		{name: "valid email selector only", mutate: func(s map[string]interface{}) { s["emailDomain"] = "example.com" }},
+		{name: "valid display name selector only", mutate: func(s map[string]interface{}) { s["tenantName"] = "Other Tenant" }},
+		{name: "valid full customization", mutate: func(s map[string]interface{}) {
+			s["execute"] = "true"
+			s["includeTypes"] = []string{"User", "Group", "App"}
+			s["emailDomain"] = "example.com"
+			s["tenantId"] = "11111111-2222-3333-4444-555555555555"
+			s["tenantName"] = "Test Tenant"
+			s["timeout"] = "30m"
+		}},
+		{name: "valid templated execute", mutate: func(s map[string]interface{}) { s["execute"] = "{{ .cleanup.execute }}" }},
+		{name: "valid explicit dry-run", mutate: func(s map[string]interface{}) { s["execute"] = "false" }},
+		{name: "missing action", mutate: func(s map[string]interface{}) { delete(s, "action") }, err: schemaErr},
+		{name: "missing name", mutate: func(s map[string]interface{}) { delete(s, "name") }, err: schemaErr},
+		{name: "missing identity", mutate: func(s map[string]interface{}) { delete(s, "identityFrom") }, err: schemaErr},
+		{name: "empty include types", mutate: func(s map[string]interface{}) { s["includeTypes"] = []string{} }, err: schemaErr},
+		{name: "duplicate include types", mutate: func(s map[string]interface{}) { s["includeTypes"] = []string{"User", "User"} }, err: schemaErr},
+		{name: "invalid include type", mutate: func(s map[string]interface{}) { s["includeTypes"] = []string{"ServicePrincipal"} }, err: schemaErr},
+		{name: "non-array include types", mutate: func(s map[string]interface{}) { s["includeTypes"] = "User" }, err: schemaErr},
+		{name: "non-string include type", mutate: func(s map[string]interface{}) { s["includeTypes"] = []interface{}{true} }, err: schemaErr},
+		{name: "empty email domain", mutate: func(s map[string]interface{}) { s["emailDomain"] = "" }, err: schemaErr},
+		{name: "empty tenant ID", mutate: func(s map[string]interface{}) { s["tenantId"] = "" }, err: schemaErr},
+		{name: "empty tenant name", mutate: func(s map[string]interface{}) { s["tenantName"] = "" }, err: schemaErr},
+		{name: "non-string email domain", mutate: func(s map[string]interface{}) { s["emailDomain"] = true }, err: schemaErr},
+		{name: "non-string tenant ID", mutate: func(s map[string]interface{}) { s["tenantId"] = 42 }, err: schemaErr},
+		{name: "non-string tenant name", mutate: func(s map[string]interface{}) { s["tenantName"] = []string{"Test Tenant"} }, err: schemaErr},
+		{name: "empty execute", mutate: func(s map[string]interface{}) { s["execute"] = "" }, err: schemaErr},
+		{name: "boolean execute", mutate: func(s map[string]interface{}) { s["execute"] = true }, err: schemaErr},
+		{name: "invalid timeout", mutate: func(s map[string]interface{}) { s["timeout"] = "soon" }, err: schemaErr},
+		{name: "unknown field", mutate: func(s map[string]interface{}) { s["deleteAll"] = "true" }, err: schemaErr},
+		{name: "reject resource group scope", mutate: func(s map[string]interface{}) { s["resourceGroup"] = "rg" }, err: schemaErr},
+		{name: "reject subscription override", mutate: func(s map[string]interface{}) { s["subscription"] = "other" }, err: schemaErr},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			step := map[string]interface{}{
+				"name":   "cleanup",
+				"action": "KustoCleanPermissions",
+				"identityFrom": map[string]interface{}{
+					"resourceGroup": "global", "step": "output", "name": "identity",
+				},
+			}
+			if tc.mutate != nil {
+				tc.mutate(step)
+			}
+			content, err := json.Marshal(map[string]interface{}{
+				"serviceGroup": "test",
+				"rolloutName":  "test",
+				"resourceGroups": []interface{}{
+					map[string]interface{}{
+						"name": "rg", "resourceGroup": "rg", "subscription": "sub",
+						"steps": []interface{}{step},
+					},
+				},
+			})
+			assert.NilError(t, err)
+			err = ValidatePipelineSchema(content)
+			if tc.err == "" {
+				assert.NilError(t, err)
+			} else {
+				assert.ErrorContains(t, err, tc.err)
+			}
+		})
+	}
+}
+
 func TestARMStackSchemaValidation(t *testing.T) {
 	const schemaErr = "pipeline is not compliant with schema pipeline.schema.v1"
 	createStep := func() map[string]interface{} {

@@ -3,7 +3,7 @@ module github.com/Azure/ARO-Tools/tools/kustoctl
 go 1.25.0
 
 require (
-	github.com/Azure/ARO-Tools/tools/cmdutils v0.0.0-20260227032723-11f678744bf9
+	github.com/Azure/ARO-Tools/tools/cmdutils v0.0.0-20261216113049-b0eb5d5055ff
 	github.com/Azure/azure-kusto-go/azkustodata v1.2.1
 	github.com/Azure/azure-sdk-for-go/sdk/azcore v1.23.0
 	github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/kusto/armkusto/v2 v2.3.0
@@ -11,6 +11,7 @@ require (
 	github.com/go-logr/logr v1.4.4
 	github.com/spf13/cobra v1.10.2
 	github.com/stretchr/testify v1.12.0
+	golang.org/x/sync v0.22.0
 )
 
 require (

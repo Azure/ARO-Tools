@@ -1,6 +1,7 @@
 package types
 
 import (
+	"encoding/json"
 	"fmt"
 	"reflect"
 	"testing"
@@ -262,6 +263,13 @@ func TestRequiredInputs(t *testing.T) {
 			input: &KustoStep{},
 		},
 		{
+			name: "kusto clean permissions full",
+			input: &KustoCleanPermissionsStep{
+				IdentityFrom: Input{StepDependency: StepDependency{ResourceGroup: "rg", Step: "identity"}, Name: "resourceId"},
+			},
+			expected: []StepDependency{{ResourceGroup: "rg", Step: "identity"}},
+		},
+		{
 			name: "pav2 full",
 			input: &Pav2Step{
 				SecretKeyVault:             Value{Input: &Input{StepDependency: StepDependency{ResourceGroup: "rg", Step: "step"}}},
@@ -422,6 +430,7 @@ func TestIsWellFormedOverInputs(t *testing.T) {
 		{in: &GenevaHealthStep{}, expected: true},
 		{in: &GrafanaManageStep{}, expected: true},
 		{in: &KustoEntityGroupsStep{}, expected: true},
+		{in: &KustoCleanPermissionsStep{}, expected: true},
 		{in: &GenericStep{}, expected: false},
 		{in: &GenericValidationStep{}, expected: false},
 		{in: &ShellValidationStep{}, expected: false},
@@ -441,5 +450,74 @@ func TestGrafanaDatasourcesStepNoBooleanFields(t *testing.T) {
 		if field.Type.Kind() == reflect.Bool {
 			t.Errorf("field %q has type bool, use string instead", field.Name)
 		}
+	}
+}
+
+func TestKustoCleanPermissionsStepRoundTrip(t *testing.T) {
+	meta := StepMeta{Name: "cleanup", Action: StepActionKustoCleanPermissions}
+	identity := Input{StepDependency: StepDependency{ResourceGroup: "global", Step: "output"}, Name: "identity"}
+	for _, tc := range []struct {
+		name     string
+		content  string
+		expected KustoCleanPermissionsStep
+	}{
+		{
+			name: "minimal leaves defaults unset",
+			content: `[{"name":"cleanup","action":"KustoCleanPermissions",
+				"identityFrom":{"resourceGroup":"global","step":"output","name":"identity"}}]`,
+			expected: KustoCleanPermissionsStep{StepMeta: meta, IdentityFrom: identity},
+		},
+		{
+			name: "full customization",
+			content: `[{"name":"cleanup","action":"KustoCleanPermissions",
+				"execute":"{{ .cleanup.execute }}","includeTypes":["User","Group","App"],
+				"emailDomain":"example.com","tenantId":"11111111-2222-3333-4444-555555555555",
+				"tenantName":"Test Tenant","timeout":"30m",
+				"identityFrom":{"resourceGroup":"global","step":"output","name":"identity"}}]`,
+			expected: KustoCleanPermissionsStep{
+				StepMeta:     meta,
+				Execute:      "{{ .cleanup.execute }}",
+				IncludeTypes: []string{"User", "Group", "App"},
+				EmailDomain:  "example.com",
+				TenantID:     "11111111-2222-3333-4444-555555555555",
+				TenantName:   "Test Tenant",
+				Timeout:      "30m",
+				IdentityFrom: identity,
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var steps Steps
+			if err := json.Unmarshal([]byte(tc.content), &steps); err != nil {
+				t.Fatal(err)
+			}
+			if len(steps) != 1 {
+				t.Fatalf("expected one step, got %d", len(steps))
+			}
+			step, ok := steps[0].(*KustoCleanPermissionsStep)
+			if !ok {
+				t.Fatalf("expected *KustoCleanPermissionsStep, got %T", steps[0])
+			}
+			if diff := cmp.Diff(&tc.expected, step); diff != "" {
+				t.Errorf("step mismatch (-want +got):\n%s", diff)
+			}
+			if got, want := step.Description(), "Step cleanup\n  Kind: KustoCleanPermissions\n"; got != want {
+				t.Errorf("Description() = %q, want %q", got, want)
+			}
+			content, err := json.Marshal(steps)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var expected, actual interface{}
+			if err := json.Unmarshal([]byte(tc.content), &expected); err != nil {
+				t.Fatal(err)
+			}
+			if err := json.Unmarshal(content, &actual); err != nil {
+				t.Fatal(err)
+			}
+			if diff := cmp.Diff(expected, actual); diff != "" {
+				t.Errorf("round-trip mismatch (-want +got):\n%s", diff)
+			}
+		})
 	}
 }
