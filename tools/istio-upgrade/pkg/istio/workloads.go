@@ -480,6 +480,7 @@ type transientLogDedup struct {
 	lastMsg, lastReason string
 }
 
+// log emits msg at info level unless it repeats the previous call's msg and reason.
 func (d *transientLogDedup) log(logger logr.Logger, msg, reason string, err error) {
 	if msg != d.lastMsg || reason != d.lastReason {
 		logger.Info(msg, "reason", reason, "err", err)
@@ -487,10 +488,14 @@ func (d *transientLogDedup) log(logger logr.Logger, msg, reason string, err erro
 	}
 }
 
+// reset clears the remembered call site so the next transient error is logged.
 func (d *transientLogDedup) reset() {
 	d.lastMsg, d.lastReason = "", ""
 }
 
+// getMeshNamespacesWithRetry lists mesh namespaces, retrying transient apiserver and
+// transport errors within namespaceListRetryTimeout. Permanent errors and expiry of
+// the caller's context are returned immediately and unwrapped.
 func getMeshNamespacesWithRetry(ctx context.Context, kubeClient *KubeClient) ([]MeshNamespace, error) {
 	logger := logr.FromContextOrDiscard(ctx).WithName("mesh-namespaces")
 	var namespaces []MeshNamespace
@@ -585,6 +590,9 @@ func transientKubeAPIReason(ctx context.Context, err error) (reason string, tran
 	case strings.Contains(err.Error(), "http2: client connection lost"):
 		return "http2-connection-lost", true
 	}
+	// context.DeadlineExceeded implements net.Error with Timeout() == true, so an attempt
+	// cut off by the poll's own deadline lands here as "net-timeout". Callers therefore
+	// check the poll ctx (ctx.Err() == nil) before recording the error as a transient.
 	var netErr net.Error
 	if errors.As(err, &netErr) && netErr.Timeout() {
 		return "net-timeout", true
@@ -592,6 +600,10 @@ func transientKubeAPIReason(ctx context.Context, err error) (reason string, tran
 	return "", false
 }
 
+// WaitForRollout polls until every Deployment, StatefulSet and DaemonSet in namespace
+// that has not opted out of sidecar injection is fully rolled out, or timeout elapses.
+// Transient list errors are retried within the same budget; permanent errors fail
+// immediately.
 func WaitForRollout(ctx context.Context, kubeClient *KubeClient, namespace string, timeout, pollInterval time.Duration) error {
 	logger := logr.FromContextOrDiscard(ctx).WithName("rollout-wait").WithValues("namespace", namespace)
 	var lastPending string

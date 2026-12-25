@@ -630,7 +630,8 @@ func TestWaitForRollout_RetriesRealMidResponseDisconnect(t *testing.T) {
 	emptyList := func(kind string) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
-			fmt.Fprintf(w, `{"kind":%q,"apiVersion":"apps/v1","metadata":{},"items":[]}`, kind)
+			_, err := fmt.Fprintf(w, `{"kind":%q,"apiVersion":"apps/v1","metadata":{},"items":[]}`, kind)
+			assert.NoError(t, err)
 		}
 	}
 	mux := http.NewServeMux()
@@ -642,7 +643,8 @@ func TestWaitForRollout_RetriesRealMidResponseDisconnect(t *testing.T) {
 			if !assert.NoError(t, err) {
 				return
 			}
-			fmt.Fprint(buf, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 1000\r\n\r\n{\"kind\":")
+			_, err = fmt.Fprint(buf, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 1000\r\n\r\n{\"kind\":")
+			assert.NoError(t, err)
 			assert.NoError(t, buf.Flush())
 			assert.NoError(t, conn.Close())
 			return
