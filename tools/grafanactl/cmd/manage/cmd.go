@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 
 	"github.com/go-logr/logr"
@@ -105,10 +106,12 @@ func (o *CompletedReconcileOptions) Run(ctx context.Context) error {
 	}
 	logger.Info("discovered Azure Monitor Workspaces via Resource Graph", "count", workspaceIDs.Len())
 
+	grafanaExists := true
 	existingIDs, err := o.getExistingIntegrations(ctx, logger)
 	if err != nil {
 		var respErr *azcore.ResponseError
-		if errors.As(err, &respErr) && respErr.StatusCode == 404 {
+		if errors.As(err, &respErr) && respErr.StatusCode == http.StatusNotFound && respErr.ErrorCode == "ResourceNotFound" {
+			grafanaExists = false
 			logger.Info("Grafana instance does not exist yet, will create")
 		} else {
 			return fmt.Errorf("failed to get existing Grafana integrations: %w", err)
@@ -187,10 +190,22 @@ func (o *CompletedReconcileOptions) Run(ctx context.Context) error {
 		)
 	}
 
-	validWorkspaceNames := grafana.WorkspaceNamesFromResourceIDs(workspaceIDs)
-	logger.Info("Reconciling datasources", "valid-workspaces", validWorkspaceNames.Len())
-	if err := o.GrafanaClient.DeleteStaleDatasources(ctx, logger, validWorkspaceNames, o.DryRun); err != nil {
-		return fmt.Errorf("failed to delete stale datasources: %w", err)
+	if grafanaExists {
+		o.GrafanaClient, err = grafana.NewClient(ctx, o.credential, o.ManagedGrafanaClient, o.SubscriptionID, o.ResourceGroup, o.GrafanaName)
+		if err != nil {
+			return fmt.Errorf("failed to create Grafana client: %w", err)
+		}
+
+		validWorkspaceNames := grafana.WorkspaceNamesFromResourceIDs(workspaceIDs)
+		logger.Info("Reconciling datasources", "valid-workspaces", validWorkspaceNames.Len())
+		if err := o.GrafanaClient.DeleteStaleDatasources(ctx, logger, validWorkspaceNames, o.DryRun); err != nil {
+			return fmt.Errorf("failed to delete stale datasources: %w", err)
+		}
+	} else {
+		// A new instance has no old datasources to clean up. Avoid data-plane access
+		// here so callers can assign Grafana Admin after provisioning completes.
+		// This also allows a dry-run against a missing instance without an endpoint.
+		logger.Info("Skipping stale datasource cleanup for a new Grafana instance")
 	}
 
 	if err := o.reconcileADXIntegrations(ctx, location, logger); err != nil {

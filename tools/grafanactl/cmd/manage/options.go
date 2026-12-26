@@ -24,6 +24,8 @@ import (
 	"github.com/Azure/ARO-Tools/tools/grafanactl/cmd/base"
 	"github.com/Azure/ARO-Tools/tools/grafanactl/internal/azure"
 	"github.com/Azure/ARO-Tools/tools/grafanactl/internal/grafana"
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore/arm"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/dashboard/armdashboard/v2"
 )
 
@@ -64,11 +66,13 @@ type ValidatedReconcileOptions struct {
 	*validatedReconcileOptions
 }
 
-// CompletedReconcileOptions represents the final, fully validated and initialized configuration
-// for reconcile operations.
+// CompletedReconcileOptions contains validated configuration and management-plane clients.
+// The Grafana data-plane client is initialized in Run only when cleanup is needed.
 type CompletedReconcileOptions struct {
 	*validatedReconcileOptions
+	// GrafanaClient is populated during Run only for existing-instance cleanup.
 	GrafanaClient                *grafana.Client
+	credential                   azcore.TokenCredential
 	ManagedGrafanaClient         *azure.ManagedGrafanaClient
 	ResourceGraphDiscoveryClient *azure.ResourceGraphDiscoveryClient
 	KustoDiscoveryClient         kustoDiscoveryClient
@@ -150,23 +154,20 @@ func (o *RawReconcileOptions) Validate(ctx context.Context) (*ValidatedReconcile
 	}, nil
 }
 
-// Complete performs final initialization to create fully usable reconcile options.
-func (o *ValidatedReconcileOptions) Complete(ctx context.Context) (*CompletedReconcileOptions, error) {
+// Complete initializes clients without requiring an existing Grafana instance or endpoint.
+func (o *ValidatedReconcileOptions) Complete(_ context.Context) (*CompletedReconcileOptions, error) {
 	cred, err := cmdutils.GetAzureTokenCredentialsForCloud(o.CloudConfig)
 	if err != nil {
 		return nil, fmt.Errorf("failed to obtain Azure credentials: %w", err)
 	}
 
-	clientOpts := o.ARMClientOptions()
+	return o.complete(cred, o.ARMClientOptions())
+}
 
+func (o *ValidatedReconcileOptions) complete(cred azcore.TokenCredential, clientOpts *arm.ClientOptions) (*CompletedReconcileOptions, error) {
 	managedGrafanaClient, err := azure.NewManagedGrafanaClient(o.SubscriptionID, cred, clientOpts)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create managed Grafana client: %w", err)
-	}
-
-	grafanaClient, err := grafana.NewClient(ctx, cred, managedGrafanaClient, o.SubscriptionID, o.ResourceGroup, o.GrafanaName)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create Grafana client: %w", err)
 	}
 
 	resourceGraphClient, err := azure.NewResourceGraphDiscoveryClient(cred, clientOpts, o.DiscoveryTagKey)
@@ -176,7 +177,7 @@ func (o *ValidatedReconcileOptions) Complete(ctx context.Context) (*CompletedRec
 
 	completed := &CompletedReconcileOptions{
 		validatedReconcileOptions:    o.validatedReconcileOptions,
-		GrafanaClient:                grafanaClient,
+		credential:                   cred,
 		ManagedGrafanaClient:         managedGrafanaClient,
 		ResourceGraphDiscoveryClient: resourceGraphClient,
 	}
